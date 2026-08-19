@@ -1,21 +1,21 @@
 {% extends "base.html" %}
 {% block title %}Settings — Shelf{% endblock %}
 {% block content %}
-<div class="max-w-2xl mx-auto" x-data="{ tab: localStorage.getItem('shelf_settings_tab') || 'library' }">
+<div class="max-w-2xl mx-auto" x-data="settingsTabs">
     <h1 class="text-2xl font-bold mb-6">Settings</h1>
 
     <!-- Tab Bar -->
     <div class="flex gap-1 mb-6 border-b border-shelf-border">
-        <button @click="tab = 'library'; localStorage.setItem('shelf_settings_tab', 'library')"
+        <button @click="setTab('library')" data-testid="tab-library"
                 :class="tab === 'library' ? 'text-white border-shelf-accent' : 'text-shelf-muted border-transparent hover:text-white'"
                 class="px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors">Library</button>
-        <button @click="tab = 'integrations'; localStorage.setItem('shelf_settings_tab', 'integrations')"
+        <button @click="setTab('integrations')" data-testid="tab-integrations"
                 :class="tab === 'integrations' ? 'text-white border-shelf-accent' : 'text-shelf-muted border-transparent hover:text-white'"
                 class="px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors">Integrations</button>
-        <button @click="tab = 'data'; localStorage.setItem('shelf_settings_tab', 'data')"
+        <button @click="setTab('data')" data-testid="tab-data"
                 :class="tab === 'data' ? 'text-white border-shelf-accent' : 'text-shelf-muted border-transparent hover:text-white'"
                 class="px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors">Data</button>
-        <button @click="tab = 'users'; localStorage.setItem('shelf_settings_tab', 'users')"
+        <button @click="setTab('users')" data-testid="tab-users"
                 :class="tab === 'users' ? 'text-white border-shelf-accent' : 'text-shelf-muted border-transparent hover:text-white'"
                 class="px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors">Users</button>
     </div>
@@ -27,6 +27,29 @@
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6">
         <h2 class="text-lg font-semibold mb-2">Collection</h2>
         <p class="text-shelf-muted">{{ item_count }} items in your library</p>
+    </div>
+
+    <!-- Navigation -->
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6">
+        <h2 class="text-lg font-semibold mb-1">Navigation</h2>
+        <p class="text-sm text-shelf-muted mb-4">Choose which tabs show in the nav bar. Browse and Settings always stay visible.</p>
+        <form action="/api/settings/nav" method="post" class="space-y-3">
+            <div>
+                <span class="block text-sm font-medium text-shelf-muted mb-2">Show in navigation</span>
+                <div class="space-y-2">
+                    {% for tab in hideable_nav_tabs %}
+                    <label class="flex items-center gap-2 text-sm">
+                        <input type="checkbox" name="{{ tab.key }}" class="rounded border-shelf-border"
+                               {% if tab.key not in hidden_nav_keys %}checked{% endif %}>
+                        {{ tab.label }}
+                    </label>
+                    {% endfor %}
+                </div>
+            </div>
+            <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
+                Save Navigation
+            </button>
+        </form>
     </div>
 
     <!-- Locations -->
@@ -117,6 +140,52 @@
         </form>
     </div>
 
+    <!-- Lending -->
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="lendingPanel"
+         data-notify-saved="{{ '1' if secrets_saved['notify_url'] else '' }}">
+        <h2 class="text-lg font-semibold mb-1">Lending</h2>
+        <p class="text-sm text-shelf-muted mb-4">Loans past their due date — or, when no due date was set, out longer than the window below — show an <span class="text-shelf-error">Overdue</span> badge. Configure a notification URL to get a daily digest of overdue loans.</p>
+        <form method="POST" action="/api/settings/lending" class="space-y-4">
+            <div>
+                <label for="lending_overdue_days" class="block text-sm font-medium text-shelf-muted mb-1">Overdue after (days, for loans without a due date — 0 disables)</label>
+                <input type="number" id="lending_overdue_days" name="lending_overdue_days" min="0" step="1"
+                       value="{{ settings.get('lending_overdue_days', '28') }}"
+                       class="w-32 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+            </div>
+            <div>
+                <label for="notify-url-input" class="block text-sm font-medium text-shelf-muted mb-1">Notification URL (ntfy topic or webhook)</label>
+                <div class="flex gap-2">
+                    <select id="notify-format-input" name="notify_format" x-ref="notifyFormat"
+                            class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text">
+                        <option value="ntfy" {% if settings.get('notify_format', 'ntfy') == 'ntfy' %}selected{% endif %}>ntfy</option>
+                        <option value="webhook" {% if settings.get('notify_format') == 'webhook' %}selected{% endif %}>Webhook (JSON)</option>
+                    </select>
+                    <input type="text" id="notify-url-input" name="notify_url" x-ref="notifyUrl" autocomplete="off"
+                           placeholder="{% if secrets_saved['notify_url'] %}Saved — leave blank to keep{% else %}https://ntfy.sh/your-private-topic{% endif %}"
+                           class="flex-1 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <button type="button"
+                            @click="testNotify"
+                            :disabled="ntTesting"
+                            class="px-3 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0">
+                        <span x-show="!ntTesting">Test</span>
+                        <span x-show="ntTesting" style="display:none">Sending...</span>
+                    </button>
+                </div>
+                <template x-if="ntStatus">
+                    <p class="text-sm mt-1" :class="ntStatus.ok ? 'text-shelf-success' : 'text-shelf-error'" x-text="ntStatus.message"></p>
+                </template>
+                {% if secrets_saved['notify_url'] %}
+                <label class="flex items-center gap-2 text-xs text-shelf-muted mt-1">
+                    <input type="checkbox" name="clear_notify_url" class="rounded border-shelf-border"> Remove saved URL (disables reminders)
+                </label>
+                {% endif %}
+            </div>
+            <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
+                Save Lending Settings
+            </button>
+        </form>
+    </div>
+
     </div><!-- /Library Tab -->
 
     <!-- Integrations Tab -->
@@ -124,31 +193,9 @@
 
     <!-- Audiobookshelf Sync -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{
-            syncing: false, result: null, absStatus: null, absTesting: false, showAbsHelp: false,
-            absUrl: '{{ settings.get('abs_url', '') }}', absToken: '{{ settings.get('abs_token', '') }}',
-            syncCurrent: 0, syncTotal: 0, syncLastTitle: '', syncLog: [], showSyncLog: false,
-            startSync() {
-                this.syncing = true; this.result = null; this.syncCurrent = 0; this.syncTotal = 0;
-                this.syncLastTitle = ''; this.syncLog = []; this.showSyncLog = false;
-                var self = this;
-                var es = new EventSource('/api/sync/audiobookshelf/stream');
-                es.onmessage = function(e) {
-                    var d = JSON.parse(e.data);
-                    if (d.type === 'progress') {
-                        self.syncCurrent = d.current;
-                        self.syncTotal = d.total;
-                        self.syncLastTitle = d.title;
-                        self.syncLog.push({i: d.current, t: d.title, s: d.status});
-                    } else if (d.type === 'done') {
-                        self.result = d; self.syncing = false; es.close();
-                    } else if (d.type === 'error') {
-                        self.result = {error: d.message}; self.syncing = false; es.close();
-                    }
-                };
-                es.onerror = function() { self.result = {error: 'Connection lost'}; self.syncing = false; es.close(); };
-            }
-         }">
+         x-data="absSync"
+         data-abs-url="{{ settings.get('abs_url', '') }}"
+         data-abs-saved="{{ '1' if secrets_saved['abs_token'] else '' }}">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold">Audiobookshelf Sync</h2>
             <button @click="showAbsHelp = true" class="text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors">Setup guide</button>
@@ -181,11 +228,12 @@
             <div>
                 <label for="abs_token" class="block text-sm font-medium text-shelf-muted mb-1">API Token</label>
                 <div class="flex gap-2">
-                    <input type="password" id="abs_token" name="abs_token" x-model="absToken" value="{{ settings.get('abs_token', '') }}" placeholder="Bearer token from ABS settings"
+                    <input type="password" id="abs_token" name="abs_token" x-model="absToken" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['abs_token'] %}Saved — leave blank to keep{% else %}Bearer token from ABS settings{% endif %}"
                            class="flex-1 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
                     <button type="button"
-                            @click="if(!absUrl || !absToken) return; absTesting=true; absStatus=null; fetch('/api/sync/audiobookshelf/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:absUrl,token:absToken})}).then(r=>r.json()).then(d=>{absStatus=d; absTesting=false}).catch(()=>{absStatus={ok:false,message:'Connection failed'}; absTesting=false})"
-                            :disabled="absTesting || !absUrl || !absToken"
+                            @click="testAbs"
+                            :disabled="absTesting || !absUrl || (!absToken && !absSaved)"
                             class="px-3 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0">
                         <span x-show="!absTesting">Test</span>
                         <span x-show="absTesting">Testing...</span>
@@ -206,9 +254,11 @@
                     </template>
                 </div>
             </div>
-            <input type="hidden" name="hardcover_token" value="{{ settings.get('hardcover_token', '') }}">
-            <input type="hidden" name="igdb_client_id" value="{{ settings.get('igdb_client_id', '') }}">
-            <input type="hidden" name="igdb_client_secret" value="{{ settings.get('igdb_client_secret', '') }}">
+            {% if secrets_saved['abs_token'] %}
+            <label class="flex items-center gap-2 text-xs text-shelf-muted">
+                <input type="checkbox" name="clear_abs_token" class="rounded border-shelf-border"> Remove saved token
+            </label>
+            {% endif %}
             <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
                 Save
             </button>
@@ -226,7 +276,7 @@
             <div x-show="syncing && syncTotal > 0" class="mt-3">
                 <div class="flex justify-between text-xs text-shelf-muted mb-1">
                     <span x-text="syncCurrent + ' / ' + syncTotal"></span>
-                    <span x-text="Math.round(syncCurrent / syncTotal * 100) + '%'"></span>
+                    <span x-text="syncPct"></span>
                 </div>
                 <div class="w-full bg-shelf-bg rounded-full h-2">
                     <div class="bg-shelf-accent rounded-full h-2 transition-all duration-200" :style="'width:' + (syncTotal ? (syncCurrent/syncTotal*100) : 0) + '%'"></div>
@@ -273,71 +323,57 @@
                 </select>
                 <button type="submit" class="px-3 py-1 bg-shelf-hover text-shelf-text rounded-lg text-xs hover:bg-shelf-border transition-colors">Save</button>
             </form>
+
+            <!-- Library selection -->
+            <div class="mt-4 pt-4 border-t border-shelf-border" x-data="absLibraries">
+                <div class="flex items-center justify-between">
+                    <div>
+                        <p class="text-sm font-medium text-shelf-text">Libraries to sync</p>
+                        <p class="text-xs text-shelf-muted">Uncheck libraries you don't want in Shelf (e.g. a dump of files you're not cataloging).</p>
+                    </div>
+                    <button @click="loadLibs()" x-show="!libs" :disabled="libsLoading"
+                            class="px-3 py-1.5 bg-shelf-hover text-shelf-text rounded-lg text-xs hover:bg-shelf-border transition-colors disabled:opacity-50 shrink-0">
+                        <span x-show="!libsLoading">Manage Libraries</span>
+                        <span x-show="libsLoading">Loading&hellip;</span>
+                    </button>
+                </div>
+                <p x-show="libsError" x-cloak class="text-xs text-shelf-error mt-2" x-text="libsError"></p>
+                <template x-if="libs">
+                    <div class="mt-3 space-y-2">
+                        <template x-for="lib in libs" :key="lib.id">
+                            <label class="flex items-center gap-2 text-sm cursor-pointer">
+                                <input type="checkbox" :checked="lib.included" @change="toggleLib(lib.id)"
+                                       class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                                <span class="text-shelf-text" x-text="lib.name"></span>
+                                <span class="text-xs text-shelf-muted" x-text="'(' + lib.media_type + ')'"></span>
+                            </label>
+                        </template>
+                        <div class="flex items-center gap-2 pt-2">
+                            <button @click="saveLibs()" :disabled="libsSaving"
+                                    class="px-3 py-1.5 bg-shelf-accent text-white rounded-lg text-xs hover:bg-shelf-accent2 transition-colors disabled:opacity-50">
+                                <span x-show="!libsSaving">Save Selection</span>
+                                <span x-show="libsSaving">Saving&hellip;</span>
+                            </button>
+                            <button @click="cleanup()" :disabled="cleaning || excludedIds().length === 0"
+                                    class="px-3 py-1.5 bg-shelf-error/20 text-shelf-error rounded-lg text-xs hover:bg-shelf-error/30 transition-colors disabled:opacity-50">
+                                <span x-show="!cleaning">Remove Excluded Items from Shelf</span>
+                                <span x-show="cleaning">Removing&hellip;</span>
+                            </button>
+                        </div>
+                        <p class="text-xs text-shelf-muted">Remove saves the selection, then deletes items already synced from unchecked libraries.</p>
+                        <template x-if="cleanResult && cleanResult.ok">
+                            <p class="text-xs text-shelf-success">Removed <span x-text="cleanResult.deleted"></span> items.</p>
+                        </template>
+                    </div>
+                </template>
+            </div>
         </div>
     </div>
 
     <!-- Hardcover -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{
-            hcStatus: null, hcTesting: false, showHcHelp: false,
-            hcToken: '{{ settings.get('hardcover_token', '') }}',
-            importing: false, importResult: null,
-            importCurrent: 0, importTotal: 0, importLastTitle: '',
-            importLog: [], showImportLog: false,
-            importOverwrite: false,
-            hcStatuses: { 1: true, 2: true, 3: true, 4: true, 5: true },
-            exporting: false, exportResult: null,
-            exportCurrent: 0, exportTotal: 0, exportLastTitle: '',
-            exportLog: [], showExportLog: false,
-            exportOwnedOnly: true,
-            startExport() {
-                this.exporting = true; this.exportResult = null;
-                this.exportCurrent = 0; this.exportTotal = 0;
-                this.exportLastTitle = ''; this.exportLog = []; this.showExportLog = false;
-                var url = '/api/hardcover/export/stream?owned=' + (this.exportOwnedOnly ? '1' : '');
-                var self = this;
-                var es = new EventSource(url);
-                es.onmessage = function(e) {
-                    var d = JSON.parse(e.data);
-                    if (d.type === 'progress') {
-                        self.exportCurrent = d.current;
-                        self.exportTotal = d.total;
-                        self.exportLastTitle = d.title;
-                        self.exportLog.push({i: d.current, t: d.title, s: d.status});
-                    } else if (d.type === 'done') {
-                        self.exportResult = d; self.exporting = false; es.close();
-                    } else if (d.type === 'error') {
-                        self.exportResult = {error: d.message}; self.exporting = false; es.close();
-                    }
-                };
-                es.onerror = function() { self.exportResult = {error: 'Connection lost'}; self.exporting = false; es.close(); };
-            },
-            startImport() {
-                this.importing = true; this.importResult = null;
-                this.importCurrent = 0; this.importTotal = 0;
-                this.importLastTitle = ''; this.importLog = []; this.showImportLog = false;
-                var sel = Object.entries(this.hcStatuses).filter(e => e[1]).map(e => e[0]).join(',');
-                var url = '/api/hardcover/import/stream?statuses=' + sel + '&overwrite=' + this.importOverwrite;
-                var self = this;
-                var es = new EventSource(url);
-                es.onmessage = function(e) {
-                    var d = JSON.parse(e.data);
-                    if (d.type === 'progress') {
-                        self.importCurrent = d.current;
-                        self.importTotal = d.total;
-                        self.importLastTitle = d.title;
-                        if (d.current > 0) {
-                            self.importLog.push({i: d.current, t: d.title, s: d.status});
-                        }
-                    } else if (d.type === 'done') {
-                        self.importResult = d; self.importing = false; es.close();
-                    } else if (d.type === 'error') {
-                        self.importResult = {error: d.message}; self.importing = false; es.close();
-                    }
-                };
-                es.onerror = function() { self.importResult = {error: 'Connection lost'}; self.importing = false; es.close(); };
-            }
-         }">
+         x-data="hardcoverPanel"
+         data-hc-saved="{{ '1' if secrets_saved['hardcover_token'] else '' }}">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold">Hardcover</h2>
             <button @click="showHcHelp = true" class="text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors">Setup guide</button>
@@ -366,12 +402,12 @@
             <div>
                 <label for="hardcover_token" class="block text-sm font-medium text-shelf-muted mb-1">API Token</label>
                 <div class="flex gap-2">
-                    <input type="password" id="hardcover_token" name="hardcover_token" x-model="hcToken"
-                           value="{{ settings.get('hardcover_token', '') }}" placeholder="Your Hardcover API token"
+                    <input type="password" id="hardcover_token" name="hardcover_token" x-model="hcToken" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['hardcover_token'] %}Saved — leave blank to keep{% else %}Your Hardcover API token{% endif %}"
                            class="flex-1 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
                     <button type="button"
-                            @click="if(!hcToken) return; hcTesting=true; hcStatus=null; fetch('/api/hardcover/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:hcToken})}).then(r=>r.json()).then(d=>{hcStatus=d; hcTesting=false}).catch(()=>{hcStatus={ok:false,message:'Connection failed'}; hcTesting=false})"
-                            :disabled="hcTesting || !hcToken"
+                            @click="testHc"
+                            :disabled="hcTesting || (!hcToken && !hcSaved)"
                             class="px-3 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0">
                         <span x-show="!hcTesting">Test</span>
                         <span x-show="hcTesting">Testing...</span>
@@ -392,12 +428,11 @@
                     </template>
                 </div>
             </div>
-            <input type="hidden" name="abs_url" value="{{ settings.get('abs_url', '') }}">
-            <input type="hidden" name="abs_token" value="{{ settings.get('abs_token', '') }}">
-            <input type="hidden" name="isbndb_api_key" value="{{ settings.get('isbndb_api_key', '') }}">
-            <input type="hidden" name="tmdb_api_key" value="{{ settings.get('tmdb_api_key', '') }}">
-            <input type="hidden" name="igdb_client_id" value="{{ settings.get('igdb_client_id', '') }}">
-            <input type="hidden" name="igdb_client_secret" value="{{ settings.get('igdb_client_secret', '') }}">
+            {% if secrets_saved['hardcover_token'] %}
+            <label class="flex items-center gap-2 text-xs text-shelf-muted">
+                <input type="checkbox" name="clear_hardcover_token" class="rounded border-shelf-border"> Remove saved token
+            </label>
+            {% endif %}
             <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
                 Save
             </button>
@@ -410,23 +445,23 @@
             <!-- Status filter checkboxes -->
             <div class="flex flex-wrap gap-x-4 gap-y-1 mb-3">
                 <label class="flex items-center gap-1.5 text-sm text-shelf-muted cursor-pointer">
-                    <input type="checkbox" x-model="hcStatuses[1]" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                    <input type="checkbox" x-model="hcFilter1" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
                     Want to Read
                 </label>
                 <label class="flex items-center gap-1.5 text-sm text-shelf-muted cursor-pointer">
-                    <input type="checkbox" x-model="hcStatuses[2]" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                    <input type="checkbox" x-model="hcFilter2" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
                     Reading
                 </label>
                 <label class="flex items-center gap-1.5 text-sm text-shelf-muted cursor-pointer">
-                    <input type="checkbox" x-model="hcStatuses[3]" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                    <input type="checkbox" x-model="hcFilter3" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
                     Read
                 </label>
                 <label class="flex items-center gap-1.5 text-sm text-shelf-muted cursor-pointer">
-                    <input type="checkbox" x-model="hcStatuses[4]" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                    <input type="checkbox" x-model="hcFilter4" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
                     Paused
                 </label>
                 <label class="flex items-center gap-1.5 text-sm text-shelf-muted cursor-pointer">
-                    <input type="checkbox" x-model="hcStatuses[5]" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                    <input type="checkbox" x-model="hcFilter5" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
                     Did Not Finish
                 </label>
             </div>
@@ -438,9 +473,9 @@
             </label>
 
             <button @click="startImport()"
-                    :disabled="importing || !hcToken"
+                    :disabled="importing || (!hcToken && !hcSaved)"
                     class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50">
-                <span x-show="!importing" x-text="hcToken ? 'Import from Hardcover' : 'Enter token to import'"></span>
+                <span x-show="!importing" x-text="(hcToken || hcSaved) ? 'Import from Hardcover' : 'Enter token to import'"></span>
                 <span x-show="importing">Importing...</span>
             </button>
 
@@ -448,7 +483,7 @@
             <div x-show="importing && importTotal > 0" class="mt-3">
                 <div class="flex justify-between text-xs text-shelf-muted mb-1">
                     <span x-text="importCurrent + ' / ' + importTotal"></span>
-                    <span x-text="Math.round(importCurrent / importTotal * 100) + '%'"></span>
+                    <span x-text="importPct"></span>
                 </div>
                 <div class="w-full bg-shelf-bg rounded-full h-2">
                     <div class="bg-shelf-accent rounded-full h-2 transition-all duration-200" :style="'width:' + (importTotal ? (importCurrent/importTotal*100) : 0) + '%'"></div>
@@ -521,9 +556,9 @@
             </label>
 
             <button @click="startExport()"
-                    :disabled="exporting || !hcToken"
+                    :disabled="exporting || (!hcToken && !hcSaved)"
                     class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50">
-                <span x-show="!exporting" x-text="hcToken ? 'Export to Hardcover' : 'Enter token to export'"></span>
+                <span x-show="!exporting" x-text="(hcToken || hcSaved) ? 'Export to Hardcover' : 'Enter token to export'"></span>
                 <span x-show="exporting">Exporting...</span>
             </button>
 
@@ -531,7 +566,7 @@
             <div x-show="exporting && exportTotal > 0" class="mt-3">
                 <div class="flex justify-between text-xs text-shelf-muted mb-1">
                     <span x-text="exportCurrent + ' / ' + exportTotal"></span>
-                    <span x-text="Math.round(exportCurrent / exportTotal * 100) + '%'"></span>
+                    <span x-text="exportPct"></span>
                 </div>
                 <div class="w-full bg-shelf-bg rounded-full h-2">
                     <div class="bg-shelf-accent rounded-full h-2 transition-all duration-200" :style="'width:' + (exportTotal ? (exportCurrent/exportTotal*100) : 0) + '%'"></div>
@@ -576,30 +611,8 @@
 
     <!-- Valuation -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{
-            valuating: false, valResult: null, keyStatus: null, testing: false, showHelp: false,
-            apiKey: '{{ settings.get('isbndb_api_key', '') }}',
-            valCurrent: 0, valTotal: 0, valLastTitle: '', valLog: [], showValLog: false,
-            startValuation() {
-                this.valuating = true; this.valResult = null; this.valCurrent = 0; this.valTotal = 0;
-                this.valLastTitle = ''; this.valLog = []; this.showValLog = false;
-                var self = this;
-                var es = new EventSource('/api/valuate/stream');
-                es.onmessage = function(e) {
-                    var d = JSON.parse(e.data);
-                    if (d.type === 'progress') {
-                        self.valCurrent = d.current; self.valTotal = d.total;
-                        self.valLastTitle = d.title;
-                        self.valLog.push({i: d.current, t: d.title, s: d.status});
-                    } else if (d.type === 'done') {
-                        self.valResult = d; self.valuating = false; es.close();
-                    } else if (d.type === 'error') {
-                        self.valResult = {message: d.message}; self.valuating = false; es.close();
-                    }
-                };
-                es.onerror = function() { self.valResult = {message: 'Connection lost'}; self.valuating = false; es.close(); };
-            }
-         }">
+         x-data="valuationPanel"
+         data-api-key-saved="{{ '1' if secrets_saved['isbndb_api_key'] else '' }}">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold">Collection Valuation</h2>
             <button @click="showHelp = true" class="text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors">How to get a key?</button>
@@ -629,12 +642,12 @@
                 <label for="isbndb_api_key" class="block text-sm font-medium text-shelf-muted mb-1">ISBNdb API Key</label>
                 <div class="flex gap-2">
                     <input type="password" id="isbndb_api_key" name="isbndb_api_key"
-                           x-model="apiKey"
-                           value="{{ settings.get('isbndb_api_key', '') }}" placeholder="Your ISBNdb API key"
+                           x-model="apiKey" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['isbndb_api_key'] %}Saved — leave blank to keep{% else %}Your ISBNdb API key{% endif %}"
                            class="flex-1 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
                     <button type="button"
-                            @click="if(!apiKey) return; testing=true; keyStatus=null; fetch('/api/valuate/test-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:apiKey})}).then(r=>r.json()).then(d=>{keyStatus=d; testing=false}).catch(()=>{keyStatus={ok:false,message:'Connection failed'}; testing=false})"
-                            :disabled="testing || !apiKey"
+                            @click="testKey"
+                            :disabled="testing || (!apiKey && !apiKeySaved)"
                             class="px-3 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0">
                         <span x-show="!testing">Test Key</span>
                         <span x-show="testing">Testing...</span>
@@ -656,22 +669,20 @@
                     </template>
                 </div>
             </div>
-            <!-- Include existing settings so they aren't cleared -->
-            <input type="hidden" name="abs_url" value="{{ settings.get('abs_url', '') }}">
-            <input type="hidden" name="abs_token" value="{{ settings.get('abs_token', '') }}">
-            <input type="hidden" name="tmdb_api_key" value="{{ settings.get('tmdb_api_key', '') }}">
-            <input type="hidden" name="hardcover_token" value="{{ settings.get('hardcover_token', '') }}">
-            <input type="hidden" name="igdb_client_id" value="{{ settings.get('igdb_client_id', '') }}">
-            <input type="hidden" name="igdb_client_secret" value="{{ settings.get('igdb_client_secret', '') }}">
+            {% if secrets_saved['isbndb_api_key'] %}
+            <label class="flex items-center gap-2 text-xs text-shelf-muted">
+                <input type="checkbox" name="clear_isbndb_api_key" class="rounded border-shelf-border"> Remove saved key
+            </label>
+            {% endif %}
             <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
                 Save
             </button>
         </form>
         <div class="border-t border-shelf-border pt-4 space-y-2">
             <button @click="startValuation()"
-                    :disabled="valuating || !apiKey"
+                    :disabled="valuating || (!apiKey && !apiKeySaved)"
                     class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50">
-                <span x-show="!valuating" x-text="apiKey ? 'Valuate Collection' : 'Enter API key to valuate'"></span>
+                <span x-show="!valuating" x-text="(apiKey || apiKeySaved) ? 'Valuate Collection' : 'Enter API key to valuate'"></span>
                 <span x-show="valuating">Valuating...</span>
             </button>
 
@@ -679,7 +690,7 @@
             <div x-show="valuating && valTotal > 0" class="mt-3">
                 <div class="flex justify-between text-xs text-shelf-muted mb-1">
                     <span x-text="valCurrent + ' / ' + valTotal"></span>
-                    <span x-text="Math.round(valCurrent / valTotal * 100) + '%'"></span>
+                    <span x-text="valPct"></span>
                 </div>
                 <div class="w-full bg-shelf-bg rounded-full h-2">
                     <div class="bg-shelf-accent rounded-full h-2 transition-all duration-200" :style="'width:' + (valTotal ? (valCurrent/valTotal*100) : 0) + '%'"></div>
@@ -723,7 +734,8 @@
 
     <!-- Movie Database (TMDb) -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{ tmdbStatus: null, tmdbTesting: false, showTmdbHelp: false, tmdbKey: '{{ settings.get('tmdb_api_key', '') }}' }">
+         x-data="tmdbPanel"
+         data-tmdb-saved="{{ '1' if secrets_saved['tmdb_api_key'] else '' }}">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold">Movie Database (TMDb)</h2>
             <button @click="showTmdbHelp = true" class="text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors">How to get a key?</button>
@@ -752,12 +764,12 @@
             <div>
                 <label for="tmdb_api_key" class="block text-sm font-medium text-shelf-muted mb-1">TMDb API Key</label>
                 <div class="flex gap-2">
-                    <input type="password" id="tmdb_api_key" name="tmdb_api_key" x-model="tmdbKey"
-                           value="{{ settings.get('tmdb_api_key', '') }}" placeholder="Your TMDb API key"
+                    <input type="password" id="tmdb_api_key" name="tmdb_api_key" x-model="tmdbKey" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['tmdb_api_key'] %}Saved — leave blank to keep{% else %}Your TMDb API key{% endif %}"
                            class="flex-1 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
                     <button type="button"
-                            @click="if(!tmdbKey) return; tmdbTesting=true; tmdbStatus=null; fetch('/api/tmdb/test-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:tmdbKey})}).then(r=>r.json()).then(d=>{tmdbStatus=d; tmdbTesting=false}).catch(()=>{tmdbStatus={ok:false,message:'Connection failed'}; tmdbTesting=false})"
-                            :disabled="tmdbTesting || !tmdbKey"
+                            @click="testTmdb"
+                            :disabled="tmdbTesting || (!tmdbKey && !tmdbSaved)"
                             class="px-3 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0">
                         <span x-show="!tmdbTesting">Test Key</span>
                         <span x-show="tmdbTesting">Testing...</span>
@@ -778,12 +790,110 @@
                     </template>
                 </div>
             </div>
-            <input type="hidden" name="abs_url" value="{{ settings.get('abs_url', '') }}">
-            <input type="hidden" name="abs_token" value="{{ settings.get('abs_token', '') }}">
-            <input type="hidden" name="isbndb_api_key" value="{{ settings.get('isbndb_api_key', '') }}">
-            <input type="hidden" name="hardcover_token" value="{{ settings.get('hardcover_token', '') }}">
-            <input type="hidden" name="igdb_client_id" value="{{ settings.get('igdb_client_id', '') }}">
-            <input type="hidden" name="igdb_client_secret" value="{{ settings.get('igdb_client_secret', '') }}">
+            {% if secrets_saved['tmdb_api_key'] %}
+            <label class="flex items-center gap-2 text-xs text-shelf-muted">
+                <input type="checkbox" name="clear_tmdb_api_key" class="rounded border-shelf-border"> Remove saved key
+            </label>
+            {% endif %}
+            <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
+                Save
+            </button>
+        </form>
+    </div>
+
+    <!-- Photo Intake (Vision) -->
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
+         x-data="{ visionProvider: '{{ settings.get('vision_provider', '') }}' }">
+        <h2 class="text-lg font-semibold mb-1">Photo Intake (Vision)</h2>
+        <p class="text-sm text-shelf-muted mb-4">Bulk-add books by photographing a shelf &mdash; a vision model reads the spines. Use the Anthropic API (best accuracy, pay per photo), any OpenAI-compatible endpoint (OpenAI, OpenRouter, or a local server like vLLM / LM Studio), or a local Ollama model (free and private, needs a vision-capable model like gemma3).</p>
+        <form action="/api/settings/vision" method="post" class="space-y-3">
+            <div>
+                <label for="vision_provider" class="block text-sm font-medium text-shelf-muted mb-1">Provider</label>
+                <select id="vision_provider" name="vision_provider" x-model="visionProvider"
+                        class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <option value="">Disabled</option>
+                    <option value="anthropic">Anthropic API</option>
+                    <option value="openai">OpenAI-compatible</option>
+                    <option value="ollama">Ollama (local)</option>
+                </select>
+            </div>
+            <div x-show="visionProvider === 'anthropic'" class="space-y-3">
+                <div>
+                    <label for="anthropic_api_key" class="block text-sm font-medium text-shelf-muted mb-1">Anthropic API Key</label>
+                    <input type="password" id="anthropic_api_key" name="anthropic_api_key" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['anthropic_api_key'] %}Saved — leave blank to keep{% else %}sk-ant-...{% endif %}"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Get one at console.anthropic.com. Stored encrypted; only used server-side.</p>
+                    {% if secrets_saved['anthropic_api_key'] %}
+                    <label class="flex items-center gap-2 text-xs text-shelf-muted mt-1">
+                        <input type="checkbox" name="clear_anthropic_api_key" class="rounded border-shelf-border"> Remove saved key
+                    </label>
+                    {% endif %}
+                </div>
+                <div>
+                    <label for="anthropic_vision_model" class="block text-sm font-medium text-shelf-muted mb-1">Model</label>
+                    <input type="text" id="anthropic_vision_model" name="anthropic_vision_model"
+                           value="{{ settings.get('anthropic_vision_model', '') }}" placeholder="claude-opus-4-8 (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                </div>
+            </div>
+            <div x-show="visionProvider === 'openai'" class="space-y-3">
+                <div>
+                    <label for="openai_base_url" class="block text-sm font-medium text-shelf-muted mb-1">Base URL</label>
+                    <input type="text" id="openai_base_url" name="openai_base_url"
+                           value="{{ settings.get('openai_base_url', '') }}" placeholder="https://api.openai.com/v1 (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Any OpenAI-compatible <span class="font-mono text-xs">/chat/completions</span> endpoint &mdash; OpenAI, OpenRouter, or a local server (vLLM, LM Studio, LocalAI&hellip;).</p>
+                </div>
+                <div>
+                    <label for="openai_api_key" class="block text-sm font-medium text-shelf-muted mb-1">API Key</label>
+                    <input type="password" id="openai_api_key" name="openai_api_key" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['openai_api_key'] %}Saved — leave blank to keep{% else %}sk-...{% endif %}"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Stored encrypted; only used server-side. Local servers that need no key can leave this blank.</p>
+                    {% if secrets_saved['openai_api_key'] %}
+                    <label class="flex items-center gap-2 text-xs text-shelf-muted mt-1">
+                        <input type="checkbox" name="clear_openai_api_key" class="rounded border-shelf-border"> Remove saved key
+                    </label>
+                    {% endif %}
+                </div>
+                <div>
+                    <label for="openai_vision_model" class="block text-sm font-medium text-shelf-muted mb-1">Model</label>
+                    <input type="text" id="openai_vision_model" name="openai_vision_model"
+                           value="{{ settings.get('openai_vision_model', '') }}" placeholder="gpt-4o-mini (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Must be a vision-capable model. Match this to whatever your endpoint serves.</p>
+                </div>
+                <div>
+                    <label for="openai_ingest_long_edge" class="block text-sm font-medium text-shelf-muted mb-1">Image size (long edge, px)</label>
+                    <input type="text" id="openai_ingest_long_edge" name="openai_ingest_long_edge" inputmode="numeric"
+                           value="{{ settings.get('openai_ingest_long_edge', '') }}" placeholder="2048 (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Resolution the model effectively sees &mdash; drives when Photo Intake offers high-res tiling.</p>
+                </div>
+            </div>
+            <div x-show="visionProvider === 'ollama'" class="space-y-3">
+                <div>
+                    <label for="ollama_url" class="block text-sm font-medium text-shelf-muted mb-1">Ollama URL</label>
+                    <input type="text" id="ollama_url" name="ollama_url"
+                           value="{{ settings.get('ollama_url', '') }}" placeholder="http://localhost:11434 (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                </div>
+                <div>
+                    <label for="ollama_model" class="block text-sm font-medium text-shelf-muted mb-1">Model</label>
+                    <input type="text" id="ollama_model" name="ollama_model"
+                           value="{{ settings.get('ollama_model', '') }}" placeholder="gemma3:12b (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Must be a vision-capable model (gemma3, qwen2.5vl, llama3.2-vision&hellip;).</p>
+                </div>
+                <div>
+                    <label for="ollama_ingest_long_edge" class="block text-sm font-medium text-shelf-muted mb-1">Image size (long edge, px)</label>
+                    <input type="text" id="ollama_ingest_long_edge" name="ollama_ingest_long_edge" inputmode="numeric"
+                           value="{{ settings.get('ollama_ingest_long_edge', '') }}" placeholder="1024 (default)"
+                           class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <p class="text-xs text-shelf-muted mt-1">Resolution the model effectively sees &mdash; drives when Photo Intake offers high-res tiling.</p>
+                </div>
+            </div>
             <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
                 Save
             </button>
@@ -792,7 +902,8 @@
 
     <!-- IGDB (Video Games) -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{ igdbStatus: null, igdbTesting: false, showIgdbHelp: false, igdbId: '{{ settings.get('igdb_client_id', '') }}', igdbSecret: '{{ settings.get('igdb_client_secret', '') }}' }">
+         x-data="igdbPanel"
+         data-igdb-saved="{{ '1' if secrets_saved['igdb_client_id'] and secrets_saved['igdb_client_secret'] else '' }}">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold">IGDB (Video Games)</h2>
             <button @click="showIgdbHelp = true" class="text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors">How to get credentials?</button>
@@ -820,19 +931,19 @@
         <form action="/api/settings" method="post" class="space-y-3">
             <div>
                 <label for="igdb_client_id" class="block text-sm font-medium text-shelf-muted mb-1">Twitch Client ID</label>
-                <input type="text" id="igdb_client_id" name="igdb_client_id" x-model="igdbId"
-                       value="{{ settings.get('igdb_client_id', '') }}" placeholder="Your Twitch Client ID"
+                <input type="text" id="igdb_client_id" name="igdb_client_id" x-model="igdbId" autocomplete="off"
+                       placeholder="{% if secrets_saved['igdb_client_id'] %}Saved — leave blank to keep{% else %}Your Twitch Client ID{% endif %}"
                        class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
             </div>
             <div>
                 <label for="igdb_client_secret" class="block text-sm font-medium text-shelf-muted mb-1">Twitch Client Secret</label>
                 <div class="flex gap-2">
-                    <input type="password" id="igdb_client_secret" name="igdb_client_secret" x-model="igdbSecret"
-                           value="{{ settings.get('igdb_client_secret', '') }}" placeholder="Your Twitch Client Secret"
+                    <input type="password" id="igdb_client_secret" name="igdb_client_secret" x-model="igdbSecret" autocomplete="new-password"
+                           placeholder="{% if secrets_saved['igdb_client_secret'] %}Saved — leave blank to keep{% else %}Your Twitch Client Secret{% endif %}"
                            class="flex-1 bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
                     <button type="button"
-                            @click="if(!igdbId || !igdbSecret) return; igdbTesting=true; igdbStatus=null; fetch('/api/igdb/test-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:igdbId,client_secret:igdbSecret})}).then(r=>r.json()).then(d=>{igdbStatus=d; igdbTesting=false}).catch(()=>{igdbStatus={ok:false,message:'Connection failed'}; igdbTesting=false})"
-                            :disabled="igdbTesting || !igdbId || !igdbSecret"
+                            @click="testIgdb"
+                            :disabled="igdbTesting || ((!igdbId || !igdbSecret) && !igdbSaved)"
                             class="px-3 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0">
                         <span x-show="!igdbTesting">Test</span>
                         <span x-show="igdbTesting">Testing...</span>
@@ -853,11 +964,12 @@
                     </template>
                 </div>
             </div>
-            <input type="hidden" name="abs_url" value="{{ settings.get('abs_url', '') }}">
-            <input type="hidden" name="abs_token" value="{{ settings.get('abs_token', '') }}">
-            <input type="hidden" name="isbndb_api_key" value="{{ settings.get('isbndb_api_key', '') }}">
-            <input type="hidden" name="hardcover_token" value="{{ settings.get('hardcover_token', '') }}">
-            <input type="hidden" name="tmdb_api_key" value="{{ settings.get('tmdb_api_key', '') }}">
+            {% if secrets_saved['igdb_client_id'] or secrets_saved['igdb_client_secret'] %}
+            <label class="flex items-center gap-2 text-xs text-shelf-muted">
+                <input type="checkbox" name="clear_igdb_client_id" @change="$el.form.clear_igdb_client_secret.checked = $el.checked" class="rounded border-shelf-border">
+                <input type="checkbox" name="clear_igdb_client_secret" class="hidden"> Remove saved credentials
+            </label>
+            {% endif %}
             <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
                 Save
             </button>
@@ -871,29 +983,7 @@
 
     <!-- Maintenance -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{
-            retrying: false, retryResult: null,
-            retryCurrent: 0, retryTotal: 0, retryLastTitle: '', retryLog: [], showRetryLog: false,
-            startRetry() {
-                this.retrying = true; this.retryResult = null; this.retryCurrent = 0; this.retryTotal = 0;
-                this.retryLastTitle = ''; this.retryLog = []; this.showRetryLog = false;
-                var self = this;
-                var es = new EventSource('/api/covers/bulk-retry/stream');
-                es.onmessage = function(e) {
-                    var d = JSON.parse(e.data);
-                    if (d.type === 'progress') {
-                        self.retryCurrent = d.current; self.retryTotal = d.total;
-                        self.retryLastTitle = d.title;
-                        self.retryLog.push({i: d.current, t: d.title, s: d.status});
-                    } else if (d.type === 'done') {
-                        self.retryResult = d; self.retrying = false; es.close();
-                    } else if (d.type === 'error') {
-                        self.retryResult = {error: d.message}; self.retrying = false; es.close();
-                    }
-                };
-                es.onerror = function() { self.retryResult = {error: 'Connection lost'}; self.retrying = false; es.close(); };
-            }
-         }">
+         x-data="maintenancePanel">
         <h2 class="text-lg font-semibold mb-4">Maintenance</h2>
         <div class="space-y-3">
             <div>
@@ -908,7 +998,7 @@
                 <div x-show="retrying && retryTotal > 0" class="mt-3">
                     <div class="flex justify-between text-xs text-shelf-muted mb-1">
                         <span x-text="retryCurrent + ' / ' + retryTotal"></span>
-                        <span x-text="Math.round(retryCurrent / retryTotal * 100) + '%'"></span>
+                        <span x-text="retryPct"></span>
                     </div>
                     <div class="w-full bg-shelf-bg rounded-full h-2">
                         <div class="bg-shelf-accent rounded-full h-2 transition-all duration-200" :style="'width:' + (retryTotal ? (retryCurrent/retryTotal*100) : 0) + '%'"></div>
@@ -946,11 +1036,63 @@
                     </div>
                 </div>
             </div>
+
+            <div>
+                <button @click="startSynopses()"
+                        :disabled="synFetching"
+                        class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50">
+                    <span x-show="!synFetching">Fetch Missing Synopses</span>
+                    <span x-show="synFetching">Fetching...</span>
+                </button>
+                <p class="text-xs text-shelf-muted mt-1">Looks up descriptions for books, ebooks, and audiobooks that don't have one (Google Books + Open Library).</p>
+
+                <!-- Progress bar -->
+                <div x-show="synFetching && synTotal > 0" class="mt-3">
+                    <div class="flex justify-between text-xs text-shelf-muted mb-1">
+                        <span x-text="synCurrent + ' / ' + synTotal"></span>
+                        <span x-text="synPct"></span>
+                    </div>
+                    <div class="w-full bg-shelf-bg rounded-full h-2">
+                        <div class="bg-shelf-accent rounded-full h-2 transition-all duration-200" :style="'width:' + (synTotal ? (synCurrent/synTotal*100) : 0) + '%'"></div>
+                    </div>
+                    <p x-show="synLastTitle" class="text-xs text-shelf-muted mt-1 truncate" x-text="synLastTitle"></p>
+                </div>
+
+                <!-- Result -->
+                <div x-show="synResult" class="mt-2 text-sm">
+                    <template x-if="synResult && synResult.error">
+                        <p class="text-shelf-error" x-text="synResult.error"></p>
+                    </template>
+                    <template x-if="synResult && !synResult.error">
+                        <p class="text-shelf-muted">
+                            Found: <span x-text="synResult.success" class="text-shelf-success"></span>,
+                            Failed: <span x-text="synResult.failed"></span>
+                            of <span x-text="synResult.total"></span> items
+                        </p>
+                    </template>
+                </div>
+
+                <!-- Detail log toggle -->
+                <div x-show="synLog.length > 0" class="mt-2">
+                    <button @click="showSynLog = !showSynLog" class="text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors">
+                        <span x-text="showSynLog ? 'Hide details' : 'Show details (' + synLog.length + ' items)'"></span>
+                    </button>
+                    <div x-show="showSynLog" x-transition class="mt-2 max-h-48 overflow-y-auto bg-shelf-bg rounded-lg p-2 text-xs font-mono space-y-0.5">
+                        <template x-for="entry in synLog" :key="entry.i">
+                            <div class="flex gap-2">
+                                <span :class="entry.s === 'found' ? 'text-shelf-success' : 'text-shelf-muted'"
+                                      x-text="entry.s" class="w-16 shrink-0"></span>
+                                <span class="truncate text-shelf-text" x-text="entry.t"></span>
+                            </div>
+                        </template>
+                    </div>
+                </div>
+            </div>
         </div>
     </div>
 
     <!-- Import / Export -->
-    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="{ importResult: null, importing: false }">
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="csvImportPanel">
         <h2 class="text-lg font-semibold mb-4">Import / Export</h2>
 
         <div class="space-y-4">
@@ -962,7 +1104,8 @@
 
             <div class="border-t border-shelf-border pt-4">
                 <p class="text-sm text-shelf-muted mb-2">Import items from a CSV file (columns: title, authors, isbn, media_type, publisher, publish_year, page_count, series_name)</p>
-                <form @submit.prevent="importing=true; importResult=null; fetch('/api/import/csv', {method:'POST', body: new FormData($el)}).then(r=>r.json()).then(d=>{importResult=d; importing=false}).catch(()=>{importResult={error:'Import failed'}; importing=false})">
+                <p class="text-sm text-shelf-muted mb-2"><strong class="text-shelf-text">Goodreads</strong> and <strong class="text-shelf-text">StoryGraph</strong> library exports are detected automatically — reading status, dates, and owned/wishlist flags are mapped for you.</p>
+                <form @submit.prevent="doImport">
                     <div class="flex gap-2 items-end">
                         <input type="file" name="file" accept=".csv" required class="text-sm text-shelf-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-sm file:bg-shelf-hover file:text-shelf-text">
                         <select name="mode" class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text">
@@ -975,6 +1118,16 @@
                             <span x-show="importing">Importing...</span>
                         </button>
                     </div>
+                    <div class="flex flex-wrap gap-x-6 gap-y-1 mt-2">
+                        <label class="flex items-center gap-2 text-sm text-shelf-muted cursor-pointer">
+                            <input type="checkbox" name="enrich_covers" value="1" checked class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                            Fetch covers after import
+                        </label>
+                        <label class="flex items-center gap-2 text-sm text-shelf-muted cursor-pointer">
+                            <input type="checkbox" name="to_read_wishlist" value="1" class="rounded border-shelf-border bg-shelf-bg text-shelf-accent focus:ring-shelf-accent">
+                            Import "to read" books as wishlist
+                        </label>
+                    </div>
                 </form>
                 <div x-show="importResult" class="mt-2 text-sm">
                     <template x-if="importResult && importResult.error">
@@ -982,8 +1135,14 @@
                     </template>
                     <template x-if="importResult && !importResult.error">
                         <p class="text-shelf-muted">
+                            <template x-if="importResult.format && importResult.format !== 'generic'">
+                                <span>Detected <span x-text="importResult.format" class="capitalize text-shelf-accent2"></span> export · </span>
+                            </template>
                             Imported: <span x-text="importResult.imported" class="text-shelf-success"></span>,
                             Skipped: <span x-text="importResult.skipped"></span>
+                            <template x-if="importResult.covers_queued > 0">
+                                <span> · Fetching <span x-text="importResult.covers_queued"></span> covers in background</span>
+                            </template>
                             <template x-if="importResult.errors && importResult.errors.length > 0">
                                 <span class="text-shelf-error"> · Errors: <span x-text="importResult.errors.length"></span></span>
                             </template>
@@ -994,20 +1153,71 @@
         </div>
     </div>
 
+    <!-- Share Links -->
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="sharePanel">
+        <h2 class="text-lg font-semibold mb-1">Sharing</h2>
+        <p class="text-sm text-shelf-muted mb-4">Public read-only links to your wishlist (for gift ideas) or collection. Anyone with the link can view titles, authors, and covers — never locations, loans, or values. Revoke a link at any time.</p>
+
+        {% if share_links %}
+        <div class="space-y-2 mb-4">
+            {% for sl in share_links %}
+            <div class="flex items-center gap-2 bg-shelf-bg rounded-lg px-4 py-2 flex-wrap" data-testid="share-link-row">
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-medium {% if sl.scope == 'wishlist' %}bg-shelf-warning/90 text-black{% else %}bg-shelf-accent/80 text-white{% endif %} uppercase">{{ sl.scope }}</span>
+                <span class="text-sm">{{ sl.label or 'Untitled link' }}</span>
+                <code class="text-xs text-shelf-muted truncate max-w-[220px]">/share/{{ sl.token }}</code>
+                <div class="ml-auto flex items-center gap-2">
+                    <button type="button" data-token="{{ sl.token }}"
+                            @click="copyLink('{{ sl.token }}', {{ sl.id }})"
+                            class="px-2 py-1 bg-shelf-hover text-shelf-text rounded text-xs hover:bg-shelf-border transition-colors">
+                        <span x-show="copied !== {{ sl.id }}">Copy link</span>
+                        <span x-show="copied === {{ sl.id }}" style="display:none" class="text-shelf-success">Copied!</span>
+                    </button>
+                    <a href="/share/{{ sl.token }}" target="_blank" rel="noopener"
+                       class="px-2 py-1 bg-shelf-hover text-shelf-text rounded text-xs hover:bg-shelf-border transition-colors">Open</a>
+                    <form action="/api/share/{{ sl.id }}/delete" method="post" class="inline">
+                        <button type="submit" class="px-2 py-1 bg-shelf-error/20 text-shelf-error rounded text-xs hover:bg-shelf-error/30 transition-colors">Revoke</button>
+                    </form>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <form action="/api/share" method="post" class="flex gap-2 items-end flex-wrap">
+            <select name="scope" class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text">
+                <option value="wishlist">Wishlist</option>
+                <option value="collection">Collection</option>
+            </select>
+            <input type="text" name="label" placeholder="Label (e.g. Dan's gift ideas)..." maxlength="100"
+                   class="flex-1 min-w-[200px] bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+            <button type="submit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
+                Create Link
+            </button>
+        </form>
+    </div>
+
     <!-- Backup & Restore -->
-    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="{ restoreResult: null, restoring: false }">
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="backupRestore">
         <h2 class="text-lg font-semibold mb-4">Backup & Restore</h2>
         <div class="space-y-4">
             <div>
-                <a href="/api/settings/backup" class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors inline-block">
-                    Download Backup
-                </a>
-                <p class="text-xs text-shelf-muted mt-1">Downloads a copy of the SQLite database file</p>
+                <form action="/api/settings/backup" method="post" class="flex gap-2 items-center">
+                    <input type="password" name="passphrase" autocomplete="new-password"
+                           placeholder="Passphrase (optional — encrypts the backup)"
+                           class="flex-1 max-w-xs bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
+                    <button type="submit" class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors whitespace-nowrap">
+                        Download Backup
+                    </button>
+                </form>
+                <p class="text-xs text-shelf-muted mt-1">Downloads a copy of the SQLite database. With a passphrase, the file is AES-encrypted (.db.enc) — safe to store off-site, but unrecoverable without the passphrase.</p>
             </div>
             <div class="border-t border-shelf-border pt-4">
-                <form @submit.prevent="restoring=true; restoreResult=null; fetch('/api/settings/restore', {method:'POST', body: new FormData($el)}).then(r=>r.json()).then(d=>{restoreResult=d; restoring=false}).catch(()=>{restoreResult={error:'Restore failed'}; restoring=false})">
+                <form @submit.prevent="doRestore">
                     <div class="flex gap-2 items-end">
-                        <input type="file" name="file" accept=".db" required class="text-sm text-shelf-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-sm file:bg-shelf-hover file:text-shelf-text">
+                        <input type="file" name="file" accept=".db,.enc" required class="text-sm text-shelf-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-sm file:bg-shelf-hover file:text-shelf-text">
+                        <input type="password" name="passphrase" autocomplete="off"
+                               placeholder="Passphrase (if encrypted)"
+                               class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text focus:ring-2 focus:ring-shelf-accent outline-none">
                         <button type="submit" :disabled="restoring"
                                 class="px-4 py-2 bg-shelf-warning/20 text-shelf-warning rounded-lg text-sm hover:bg-shelf-warning/30 transition-colors disabled:opacity-50 whitespace-nowrap">
                             <span x-show="!restoring">Restore</span>
@@ -1027,6 +1237,150 @@
         </div>
     </div>
 
+    <!-- Portable Archive -->
+    <div class="bg-shelf-card rounded-xl border border-shelf-border p-6" x-data="archivePanel">
+        <h2 class="text-lg font-semibold mb-1">Portable archive</h2>
+        <p class="text-sm text-shelf-muted mb-4">For moving between instances or apps; no credentials included.</p>
+        <div class="space-y-4">
+            <div>
+                <a href="/api/export/archive" class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors inline-block">
+                    Export Archive
+                </a>
+            </div>
+
+            <div class="border-t border-shelf-border pt-4">
+                <p class="text-sm text-shelf-muted mb-2">Import a portable archive (.zip) exported from another Shelf instance, including covers. Nothing is written until you confirm the preview.</p>
+
+                <!-- Step 1 — choose a file and a mode -->
+                <form @submit.prevent="doPlan" x-show="step === 1">
+                    <div class="flex gap-2 items-end">
+                        <input type="file" name="file" accept=".zip" required class="text-sm text-shelf-muted file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-sm file:bg-shelf-hover file:text-shelf-text">
+                        <select name="mode" class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text">
+                            <option value="skip">Skip duplicates</option>
+                            <option value="update">Update duplicates</option>
+                        </select>
+                        <button type="submit" :disabled="planning"
+                                class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors disabled:opacity-50 whitespace-nowrap">
+                            <span x-show="!planning">Preview import</span>
+                            <span x-show="planning">Reading archive...</span>
+                        </button>
+                    </div>
+                </form>
+
+                <!-- Step 2 — what the import would do, and what to include.
+                     x-if, not x-show: x-show still evaluates its children, and
+                     every expression below reads through `plan`, which doesn't
+                     exist until the preview comes back. -->
+                <template x-if="step === 2 && plan">
+                <div class="text-sm space-y-4">
+                    <div>
+                        <p class="text-shelf-text">
+                            This archive holds <span class="font-semibold" x-text="plan.summary.items_total"></span> items —
+                            <span x-text="verdictSentence()"></span>.
+                        </p>
+                        <p class="text-xs text-shelf-muted mt-1" x-show="basisNote()">
+                            Duplicate matching: <span x-text="basisNote()"></span>. Title/author matches are a heuristic.
+                        </p>
+                        <p class="text-shelf-muted mt-1" x-show="payloadNote()" x-text="payloadNote()"></p>
+                        <p class="text-xs text-shelf-error mt-1" x-show="plan.summary.errors.length > 0">
+                            <span x-text="plan.summary.errors.length"></span> item(s) can't be imported and will be skipped.
+                        </p>
+                    </div>
+
+                    <div class="space-y-2 border-t border-shelf-border pt-3">
+                        <p class="text-xs uppercase tracking-wide text-shelf-muted">Include</p>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="plan.summary.create > 0">
+                            <input type="checkbox" x-model="selCreates" class="rounded border-shelf-border bg-shelf-bg">
+                            <span><span x-text="plan.summary.create"></span> new items</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="plan.summary.update > 0">
+                            <input type="checkbox" x-model="selUpdates" class="rounded border-shelf-border bg-shelf-bg">
+                            <span>Update <span x-text="plan.summary.update"></span> matched items</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="plan.summary.covers_install > 0">
+                            <input type="checkbox" x-model="selCovers" class="rounded border-shelf-border bg-shelf-bg">
+                            <span><span x-text="plan.summary.covers_install"></span> covers (only for items without one)</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="planMode === 'update' && plan.summary.covers_replace > 0">
+                            <input type="checkbox" x-model="selReplaceCovers" class="rounded border-shelf-border bg-shelf-bg">
+                            <span class="text-shelf-warning" x-text="replaceCoversNote()"></span>
+                        </label>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="plan.summary.reading_log > 0">
+                            <input type="checkbox" x-model="selReadingLog" class="rounded border-shelf-border bg-shelf-bg">
+                            <span><span x-text="plan.summary.reading_log"></span> reading-log entries</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="plan.summary.checkouts > 0">
+                            <input type="checkbox" x-model="selCheckouts" class="rounded border-shelf-border bg-shelf-bg">
+                            <span><span x-text="plan.summary.checkouts"></span> loans</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-shelf-text" x-show="valuationNote()">
+                            <input type="checkbox" x-model="selValuation" class="rounded border-shelf-border bg-shelf-bg">
+                            <span x-text="valuationNote()"></span>
+                        </label>
+                        <p class="text-xs text-shelf-muted" x-show="plan.summary.skip > 0">
+                            <span x-text="plan.summary.skip"></span> items already in your library are skipped either way.
+                        </p>
+                    </div>
+
+                    <div class="flex gap-2 items-center border-t border-shelf-border pt-3">
+                        <button type="button" @click="doApply" :disabled="importing"
+                                class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors disabled:opacity-50 whitespace-nowrap">
+                            <span x-show="!importing" x-text="importLabel()"></span>
+                            <span x-show="importing">Importing...</span>
+                        </button>
+                        <button type="button" @click="startOver" :disabled="importing"
+                                class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors disabled:opacity-50">
+                            Start over
+                        </button>
+                    </div>
+                </div>
+                </template>
+
+                <!-- Step 3 — what the import actually did -->
+                <div x-show="step === 3" class="text-sm space-y-2">
+                    <template x-if="importResult && importResult.error">
+                        <p class="text-shelf-error" x-text="importResult.error"></p>
+                    </template>
+                    <template x-if="importResult && !importResult.error">
+                        <p class="text-shelf-muted">
+                            Imported: <span x-text="importResult.imported" class="text-shelf-success"></span>,
+                            Updated: <span x-text="importResult.updated"></span>,
+                            Skipped: <span x-text="importResult.skipped"></span>
+                            <template x-if="importResult.covers_installed > 0">
+                                <span> · Covers installed: <span x-text="importResult.covers_installed"></span></span>
+                            </template>
+                            <template x-if="importResult.covers_replaced > 0">
+                                <span> · Covers replaced: <span x-text="importResult.covers_replaced"></span></span>
+                            </template>
+                            <template x-if="importResult.errors && importResult.errors.length > 0">
+                                <span class="text-shelf-error"> · Errors: <span x-text="importResult.errors.length"></span></span>
+                            </template>
+                        </p>
+                    </template>
+                    <p class="text-xs text-shelf-muted" x-show="driftedNote()" x-text="driftedNote()"></p>
+                    <ul class="text-xs text-shelf-muted space-y-0.5" x-show="deselectedLines.length > 0">
+                        <template x-for="(line, i) in deselectedLines" :key="i">
+                            <li x-text="line"></li>
+                        </template>
+                    </ul>
+                    <template x-if="importResult && importResult.errors && importResult.errors.length > 0">
+                        <ul class="mt-1 text-xs text-shelf-error space-y-0.5">
+                            <template x-for="(err, i) in importResult.errors" :key="i">
+                                <li x-text="err"></li>
+                            </template>
+                        </ul>
+                    </template>
+                    <button type="button" @click="startOver"
+                            class="px-4 py-2 bg-shelf-hover text-shelf-text rounded-lg text-sm hover:bg-shelf-border transition-colors">
+                        Start over
+                    </button>
+                </div>
+
+                <p class="mt-2 text-sm text-shelf-error" x-show="errorMessage" x-text="errorMessage"></p>
+            </div>
+        </div>
+    </div>
+
     </div><!-- /Data Tab -->
 
     <!-- Users Tab -->
@@ -1034,54 +1388,7 @@
 
     <!-- User Management -->
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6"
-         x-data="{
-            users: [],
-            newUser: { username: '', display_name: '', password: '', role: 'viewer' },
-            addResult: null,
-            async loadUsers() {
-                const r = await fetch('/api/users');
-                this.users = await r.json();
-            },
-            async addUser() {
-                this.addResult = null;
-                const form = new FormData();
-                form.append('username', this.newUser.username);
-                form.append('display_name', this.newUser.display_name);
-                form.append('password', this.newUser.password);
-                form.append('role', this.newUser.role);
-                const r = await fetch('/api/users', { method: 'POST', body: form });
-                const d = await r.json();
-                this.addResult = d;
-                if (d.ok) {
-                    this.newUser = { username: '', display_name: '', password: '', role: 'viewer' };
-                    await this.loadUsers();
-                }
-            },
-            async updateRole(id, role) {
-                const form = new FormData();
-                form.append('role', role);
-                const r = await fetch('/api/users/' + id + '/role', { method: 'POST', body: form });
-                const d = await r.json();
-                if (!d.ok) alert(d.message);
-                else await this.loadUsers();
-            },
-            async resetPassword(id) {
-                const pw = prompt('Enter new password (min 8 characters):');
-                if (!pw) return;
-                const form = new FormData();
-                form.append('password', pw);
-                const r = await fetch('/api/users/' + id + '/password', { method: 'POST', body: form });
-                const d = await r.json();
-                alert(d.message);
-            },
-            async deleteUser(id, name) {
-                if (!confirm('Delete user ' + name + '?')) return;
-                const r = await fetch('/api/users/' + id, { method: 'DELETE' });
-                const d = await r.json();
-                if (!d.ok) alert(d.message);
-                else await this.loadUsers();
-            }
-         }"
+         x-data="usersPanel"
          x-init="loadUsers()">
         <h2 class="text-lg font-semibold mb-4">Users</h2>
 
@@ -1114,13 +1421,13 @@
         <div class="border-t border-shelf-border pt-4">
             <h3 class="text-sm font-semibold text-shelf-muted mb-3">Add User</h3>
             <div class="grid grid-cols-2 gap-3">
-                <input x-model="newUser.username" type="text" placeholder="Username" required
+                <input x-model="newUsername" type="text" placeholder="Username" required
                     class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text placeholder-shelf-muted/40 focus:outline-none focus:border-shelf-accent">
-                <input x-model="newUser.display_name" type="text" placeholder="Display Name (optional)"
+                <input x-model="newDisplayName" type="text" placeholder="Display Name (optional)"
                     class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text placeholder-shelf-muted/40 focus:outline-none focus:border-shelf-accent">
-                <input x-model="newUser.password" type="password" placeholder="Password (min 8 chars)" required
+                <input x-model="newPassword" type="password" placeholder="Password (min 8 chars)" required
                     class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text placeholder-shelf-muted/40 focus:outline-none focus:border-shelf-accent">
-                <select x-model="newUser.role"
+                <select x-model="newRole"
                     class="bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2 text-sm text-shelf-text focus:outline-none focus:border-shelf-accent">
                     <option value="viewer">Viewer</option>
                     <option value="editor">Editor</option>

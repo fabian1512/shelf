@@ -1,4 +1,5 @@
 import logging
+import os
 import secrets
 import time
 from datetime import datetime, timezone, timedelta
@@ -36,11 +37,12 @@ def get_secret_key() -> str:
 
         key = secrets.token_hex(32)
         db.execute(
-            "INSERT INTO settings (key, value) VALUES ('secret_key', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = ?",
-            (key, key),
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('secret_key', ?)",
+            (key,),
         )
-        _cached_secret_key = key
+        # Read back what was actually stored — another process may have beaten us
+        row = db.execute("SELECT value FROM settings WHERE key = 'secret_key'").fetchone()
+        _cached_secret_key = row["value"]
         return _cached_secret_key
 
 
@@ -52,13 +54,14 @@ def verify_password(plain: str, hashed: str) -> bool:
     return bcrypt.checkpw(plain.encode(), hashed.encode())
 
 
-def create_token(user_id: int, username: str, role: str, display_name: str | None = None) -> str:
+def create_token(user_id: int, username: str, role: str, display_name: str | None = None, token_version: int = 1) -> str:
     now = datetime.now(timezone.utc)
     payload = {
-        "sub": user_id,
+        "sub": str(user_id),
         "username": username,
         "role": role,
         "display_name": display_name or username,
+        "tv": token_version,
         "iat": now,
         "exp": now + timedelta(seconds=JWT_EXPIRY_SECONDS),
     }
@@ -76,13 +79,31 @@ def decode_token(token: str) -> dict | None:
         return None
 
 
-def set_auth_cookie(response: Response, token: str) -> None:
+def set_auth_cookie(response: Response, token: str, csrf_token: str | None = None) -> None:
+    secure = not os.environ.get("SHELF_DEV_INSECURE_COOKIES")
+    if os.environ.get("SHELF_DEV_INSECURE_COOKIES"):
+        logger.warning(
+            "SHELF_DEV_INSECURE_COOKIES is set — auth cookie is NOT secure. "
+            "Never use this in production."
+        )
     response.set_cookie(
         key="access_token",
         value=token,
         httponly=True,
-        secure=True,
-        samesite="lax",
+        secure=secure,
+        samesite="strict",
+        max_age=JWT_EXPIRY_SECONDS,
+        path="/",
+    )
+    # Set a paired CSRF token cookie (readable by JS for double-submit)
+    if csrf_token is None:
+        csrf_token = secrets.token_hex(32)
+    response.set_cookie(
+        key="csrf_token",
+        value=csrf_token,
+        httponly=False,
+        secure=secure,
+        samesite="strict",
         max_age=JWT_EXPIRY_SECONDS,
         path="/",
     )
@@ -90,6 +111,7 @@ def set_auth_cookie(response: Response, token: str) -> None:
 
 def clear_auth_cookie(response: Response) -> None:
     response.delete_cookie(key="access_token", path="/")
+    response.delete_cookie(key="csrf_token", path="/")
 
 
 def get_current_user(request: Request) -> dict | None:
@@ -100,8 +122,19 @@ def get_current_user(request: Request) -> dict | None:
     payload = decode_token(token)
     if not payload:
         return None
+
+    # Check token version against DB to detect invalidated tokens
+    token_tv = payload.get("tv", 1)
+    user_id = int(payload["sub"])
+    with get_db() as db:
+        row = db.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            return None
+        if row["token_version"] != token_tv:
+            return None
+
     return {
-        "id": payload["sub"],
+        "id": user_id,
         "username": payload["username"],
         "role": payload["role"],
         "display_name": payload.get("display_name", payload["username"]),
@@ -122,8 +155,8 @@ def should_refresh_token(request: Request) -> str | None:
     half_life = (exp - iat) / 2
     if now > iat + half_life:
         return create_token(
-            payload["sub"], payload["username"], payload["role"],
-            payload.get("display_name"),
+            int(payload["sub"]), payload["username"], payload["role"],
+            payload.get("display_name"), payload.get("tv", 1),
         )
     return None
 

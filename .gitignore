@@ -1,4 +1,7 @@
 data/
-docs/
+data-dev/
 .env
 __pycache__/
+docs/
+.coverage
+htmlcov/

@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os
 import re
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -31,7 +33,7 @@ from starlette.responses import Response, RedirectResponse
 
 from app.config import COVERS_DIR, DATA_DIR, MEDIA_TYPES, get_client_ip
 from app.database import init_db, get_db
-from app.routers import pages, items, locations, platforms, settings, sync, checkouts, valuation, hardcover
+from app.routers import pages, items, locations, platforms, settings, sync, checkouts, valuation, hardcover, store, series, share, tags, intake, archive
 from app.routers import auth_routes
 
 
@@ -39,15 +41,86 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next) -> Response:
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "SAMEORIGIN"
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["X-XSS-Protection"] = "1; mode=block"
+        # No 'unsafe-inline', no CDN hosts, and no 'unsafe-eval': all JS is
+        # served from /static and Alpine is the CSP build (no new Function) —
+        # see docs/plans/CSP_BUNDLING.md and docs/plans/ALPINE_CSP.md.
+        # scripts/check_alpine_csp.py keeps template expressions parseable.
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob: https:; "  # blob: for the intake photo preview
+            "connect-src 'self'; "  # PWA sync queue + SSE are same-origin only
+            "font-src 'self' data:; "
+            "base-uri 'self'; "
+            "form-action 'self'; "
+            "frame-ancestors 'none';"
+        )
+        # Camera stays first-party for barcode scanning (html5-qrcode getUserMedia);
+        # everything else is denied outright.
+        response.headers["Permissions-Policy"] = (
+            "camera=(self), microphone=(), geolocation=(), payment=(), usb=()"
+        )
         return response
 
 
-_SKIP_AUTH_PATHS = frozenset({"/login", "/setup"})
-_SKIP_AUTH_PREFIXES = ("/static/", "/covers/")
+_SKIP_AUTH_PATHS = frozenset({"/login", "/setup", "/logout", "/health", "/sw.js"})
+_SKIP_AUTH_PREFIXES = ("/static/", "/covers/", "/share/")
+
+# Methods that mutate state and must carry a CSRF token
+_CSRF_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+class CSRFMiddleware(BaseHTTPMiddleware):
+    """Double-submit cookie CSRF protection for all state-mutating requests.
+
+    HTMX sends the X-CSRF-Token header (configured in base.html).  Standard
+    browser form submissions are also blocked unless the hidden _csrf field or
+    header matches the csrf_token cookie.
+    """
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        path = request.url.path
+
+        # Only validate state-mutating methods on authenticated paths
+        if request.method not in _CSRF_METHODS:
+            return await call_next(request)
+        if path in _SKIP_AUTH_PATHS or path.startswith(_SKIP_AUTH_PREFIXES):
+            return await call_next(request)
+
+        cookie_token = request.cookies.get("csrf_token")
+        if not cookie_token:
+            return Response("CSRF token missing", status_code=403)
+
+        # Accept token from header (HTMX) or form field (plain HTML forms).
+        # IMPORTANT: for form bodies we must cache the raw bytes BEFORE calling
+        # call_next, because BaseHTTPMiddleware's receive stream is consumed once.
+        # We replay the body via a patched Request so the route handler can still
+        # read the form data normally.
+        submitted = request.headers.get("X-CSRF-Token")
+        body_bytes: bytes | None = None
+        if not submitted:
+            content_type = request.headers.get("content-type", "")
+            if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+                body_bytes = await request.body()  # caches in request._body
+                form = await request.form()
+                submitted = form.get("_csrf")
+
+        if not submitted or submitted != cookie_token:
+            return Response("CSRF validation failed", status_code=403)
+
+        # If we consumed the body, replay it so the route handler can read it too
+        if body_bytes is not None:
+            async def _replay_receive():
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+
+            patched = Request(request.scope, _replay_receive)
+            return await call_next(patched)
+
+        return await call_next(request)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -77,25 +150,33 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
 
-        # Sliding expiry: refresh token if past half-life
+        # Sliding expiry: refresh token if past half-life, preserving CSRF token
         if user:
             fresh_token = should_refresh_token(request)
             if fresh_token:
-                set_auth_cookie(response, fresh_token)
+                set_auth_cookie(response, fresh_token, request.cookies.get("csrf_token"))
 
         return response
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    """Simple in-memory per-IP rate limiter for API endpoints."""
+    """Simple in-memory per-IP rate limiter for API endpoints.
+
+    Uses a bounded OrderedDict (max MAX_IPS entries) to prevent unbounded
+    memory growth from rotating IPs or IPv6 address churn.
+    """
+
+    MAX_IPS = 1000
 
     def __init__(self, app, requests_per_minute: int = 60):
         super().__init__(app)
         self.rpm = requests_per_minute
-        self._hits: dict[str, list[float]] = {}
+        self._hits: OrderedDict[str, list[float]] = OrderedDict()
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        import time
+        # Disable rate limiting when explicitly configured (e.g. test suite)
+        if os.environ.get("SHELF_DISABLE_RATE_LIMIT"):
+            return await call_next(request)
 
         # Disable rate limiting in tests
         if os.environ.get("TESTING"):
@@ -103,29 +184,27 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         # Only rate-limit API and auth endpoints
         path = request.url.path
-        if not (path.startswith("/api/") or path in ("/login", "/setup")):
+        if not (path.startswith(("/api/", "/share/")) or path in ("/login", "/setup")):
             return await call_next(request)
 
         ip = get_client_ip(request)
         now = time.time()
         window = now - 60
 
-        # Clean old entries and check count
-        hits = self._hits.get(ip, [])
-        hits = [t for t in hits if t > window]
+        # Evict this IP's stale timestamps and check the limit
+        hits = [t for t in self._hits.get(ip, []) if t > window]
         if len(hits) >= self.rpm:
             return Response("Rate limit exceeded", status_code=429)
 
         hits.append(now)
-        self._hits[ip] = hits
 
-        # Periodic cleanup of stale IPs (every ~100 requests)
-        if len(self._hits) > 1000:
-            self._hits = {
-                k: [t for t in v if t > window]
-                for k, v in self._hits.items()
-                if any(t > window for t in v)
-            }
+        # Update entry and move to end (most-recently-seen)
+        self._hits[ip] = hits
+        self._hits.move_to_end(ip)
+
+        # Evict the oldest IP when the dict exceeds the cap
+        while len(self._hits) > self.MAX_IPS:
+            self._hits.popitem(last=False)
 
         return await call_next(request)
 
@@ -147,7 +226,6 @@ async def _periodic_abs_sync():
 
                 # Check last sync time
                 last = db.execute("SELECT value FROM settings WHERE key = 'abs_last_sync'").fetchone()
-                import time
                 now = time.time()
                 if last and last["value"]:
                     elapsed = now - float(last["value"])
@@ -187,7 +265,6 @@ async def _periodic_hardcover_sync():
                     continue
 
                 last = db.execute("SELECT value FROM settings WHERE key = 'hc_last_sync'").fetchone()
-                import time
                 now = time.time()
                 if last and last["value"]:
                     elapsed = now - float(last["value"])
@@ -211,20 +288,81 @@ async def _periodic_hardcover_sync():
             logger.exception("Periodic Hardcover sync failed")
 
 
+_LOAN_REMINDER_INTERVAL = 86400  # at most one digest per day
+
+
+async def check_loan_reminders() -> bool:
+    """One reminder pass: send a digest if overdue loans exist, a notify URL
+    is configured, and no digest went out in the last 24h. Returns True when
+    a digest was sent."""
+    from app.database import get_setting
+    from app.routers.checkouts import get_overdue_loans
+    from app.services.notify import send_notification
+
+    with get_db() as db:
+        url = get_setting(db, "notify_url")
+        if not url:
+            return False
+        fmt = get_setting(db, "notify_format") or "ntfy"
+        last = db.execute(
+            "SELECT value FROM settings WHERE key = 'loan_reminder_last_sent'"
+        ).fetchone()
+        now = time.time()
+        if last and last["value"] and now - float(last["value"]) < _LOAN_REMINDER_INTERVAL:
+            return False
+        overdue = get_overdue_loans(db)
+
+    if not overdue:
+        return False
+
+    lines = [
+        f"{o['title']} — {o['borrower_name']} ({o['days_out']} days out)"
+        for o in overdue
+    ]
+    title = f"Shelf: {len(overdue)} overdue loan{'s' if len(overdue) != 1 else ''}"
+    ok = await send_notification(url, title, "\n".join(lines), fmt)
+    if ok:
+        with get_db() as db:
+            db.execute(
+                "INSERT INTO settings (key, value) VALUES ('loan_reminder_last_sent', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = ?",
+                (str(now), str(now)),
+            )
+        logger.info("Loan reminder digest sent (%d overdue)", len(overdue))
+    return ok
+
+
+async def _periodic_loan_reminders():
+    """Background task: check for overdue loans and send the daily digest."""
+    while True:
+        await asyncio.sleep(300)  # check every 5 minutes
+        try:
+            await check_loan_reminders()
+        except Exception:
+            logger.exception("Loan reminder check failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     # Initialize secret key on startup
     from app.auth import get_secret_key
     get_secret_key()
+    # Move sensitive settings off the legacy JWT-derived encryption key.
+    # Runs every startup (idempotent), which also covers restored backups.
+    from app.crypto import migrate_sensitive_settings
+    migrate_sensitive_settings()
     task = asyncio.create_task(_periodic_abs_sync())
     hc_task = asyncio.create_task(_periodic_hardcover_sync())
+    loan_task = asyncio.create_task(_periodic_loan_reminders())
     yield
     task.cancel()
     hc_task.cancel()
+    loan_task.cancel()
 
 
 app = FastAPI(title="Shelf", lifespan=lifespan)
+app.add_middleware(CSRFMiddleware)
 app.add_middleware(AuthMiddleware)
 app.add_middleware(RateLimitMiddleware, requests_per_minute=60)
 app.add_middleware(SecurityHeadersMiddleware)
@@ -241,9 +379,20 @@ templates_dir = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(templates_dir))
 
 def strip_html(value: str) -> str:
+    """Render API-sourced rich text as plain text. Open Library descriptions
+    mix HTML, markdown links (often spam), and emphasis markers."""
     if not value:
         return ""
-    return re.sub(r"<[^>]+>", "", value)
+    import html as html_mod
+    # <br> and paragraph breaks become newlines (rendered via whitespace-pre-line)
+    value = re.sub(r"<br\s*/?>|</p>\s*<p[^>]*>", "\n", value, flags=re.IGNORECASE)
+    value = re.sub(r"<[^>]+>", "", value)
+    value = re.sub(r"\[([^\]]*)\]\([^)]*\)", "", value)  # markdown links, label included
+    # emphasis markers; underscores only at word boundaries (snake_case stays)
+    value = re.sub(r"(\*\*?)(?=\S)(.+?)(?<=\S)\1", r"\2", value)
+    value = re.sub(r"(?<!\w)(__?)(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", value)
+    value = re.sub(r"\n{3,}", "\n\n", value)
+    return html_mod.unescape(value).strip()
 
 templates.env.filters["strip_html"] = strip_html
 
@@ -259,16 +408,20 @@ def _template_response_with_user(request_or_self, *args, **kwargs):
     else:
         return _original_template_response(request_or_self, *args, **kwargs)
 
-    # Find the context dict and inject user
+    # Find the context dict and inject user + the nav tabs that user can see
+    from app.nav import visible_tabs
+    user = getattr(request.state, "user", None)
     context = kwargs.get('context', None)
     if context is None:
         # Context is a positional arg (3rd after request, name)
         for i, a in enumerate(args):
             if isinstance(a, dict):
-                a.setdefault("user", getattr(request.state, "user", None))
+                a.setdefault("user", user)
+                a.setdefault("nav_tabs", visible_tabs(user))
                 break
     else:
-        context.setdefault("user", getattr(request.state, "user", None))
+        context.setdefault("user", user)
+        context.setdefault("nav_tabs", visible_tabs(user))
 
     return _original_template_response(request_or_self, *args, **kwargs)
 
@@ -283,6 +436,17 @@ app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 COVERS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/covers", StaticFiles(directory=str(COVERS_DIR)), name="covers")
 
+# Health check (unauthenticated, for container orchestration)
+@app.get("/health")
+async def health():
+    try:
+        with get_db() as db:
+            db.execute("SELECT 1")
+        return {"status": "ok"}
+    except Exception:
+        return Response("Database unavailable", status_code=503)
+
+
 # Routers
 app.include_router(auth_routes.router)
 app.include_router(pages.router)
@@ -294,3 +458,9 @@ app.include_router(sync.router)
 app.include_router(checkouts.router)
 app.include_router(valuation.router)
 app.include_router(hardcover.router)
+app.include_router(store.router)
+app.include_router(series.router)
+app.include_router(share.router)
+app.include_router(tags.router)
+app.include_router(intake.router)
+app.include_router(archive.router)

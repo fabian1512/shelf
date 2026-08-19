@@ -409,9 +409,10 @@ async def find_book_id_by_isbn(isbn: str, token: str, client: httpx.AsyncClient)
 
 async def create_user_book(token: str, book_id: int, status_id: int | None = None) -> dict:
     """Add a book to the user's Hardcover library. Returns {ok, user_book_id} or {ok, message}."""
-    obj_parts = [f"book_id: {book_id}"]
+    # Coerce to int to prevent injection if callers ever pass non-integer values
+    obj_parts = [f"book_id: {int(book_id)}"]
     if status_id:
-        obj_parts.append(f"status_id: {status_id}")
+        obj_parts.append(f"status_id: {int(status_id)}")
     obj = ", ".join(obj_parts)
 
     query = f"""
@@ -435,14 +436,15 @@ async def update_user_book(token: str, user_book_id: int, status_id: int | None 
     """Update a book in the user's Hardcover library. Returns {ok} or {ok, message}."""
     obj_parts = []
     if status_id is not None:
-        obj_parts.append(f"status_id: {status_id}")
+        # Coerce to int to prevent injection if callers ever pass non-integer values
+        obj_parts.append(f"status_id: {int(status_id)}")
     if not obj_parts:
         return {"ok": True}
     obj = ", ".join(obj_parts)
 
     query = f"""
     mutation {{
-      update_user_book(id: {user_book_id}, object: {{ {obj} }}) {{
+      update_user_book(id: {int(user_book_id)}, object: {{ {obj} }}) {{
         id
       }}
     }}
@@ -538,3 +540,175 @@ async def sync_reading_statuses(token: str) -> dict:
                 unchanged += 1
 
     return {"updated": updated, "unchanged": unchanged, "total": len(linked)}
+
+
+# --- Series completeness (see docs/plans/SERIES_TRACKING.md) ---
+
+
+def _parse_series_entries(entries: list) -> list[dict]:
+    """Normalize book_series rows ({position, book{...}}) to book summaries.
+
+    Hardcover series listings mix in translated editions, box sets, and
+    split-volume foreign serializations as separate book rows. Three filters
+    reduce that to the canonical run (validated live against Dungeon Crawler
+    Carl, Hyperion Cantos, and Ender's Saga — 24/36/23 raw rows -> 9/8/10):
+      1. drop rows with canonical_id (translations/dupes of another row)
+         or compilation=true (box sets),
+      2. collapse rows sharing an integer position to the most-shelved one,
+      3. drop rows below 1% of the series' max users_count (catches foreign
+         split volumes at unique fractional positions, which nothing above
+         removes). Relative floor only — an obscure series where every book
+         has a handful of readers keeps all its rows.
+    """
+    books = []
+    seen_ids = set()
+    for entry in entries or []:
+        book = (entry or {}).get("book") or {}
+        if not book.get("title") or not book.get("id"):
+            continue
+        if book["id"] in seen_ids:
+            continue
+        if book.get("canonical_id") is not None or book.get("compilation"):
+            continue
+        seen_ids.add(book["id"])
+
+        authors = None
+        contributions = book.get("contributions", [])
+        if contributions:
+            names = [c["author"]["name"] for c in contributions if c.get("author", {}).get("name")]
+            if names:
+                authors = ", ".join(names)
+
+        cover_url = None
+        ci = book.get("cached_image")
+        if isinstance(ci, dict):
+            cover_url = ci.get("url")
+        elif isinstance(ci, str):
+            cover_url = ci
+
+        books.append({
+            "hardcover_book_id": book["id"],
+            "title": book["title"],
+            "authors": authors,
+            "cover_url": cover_url,
+            "year": book.get("release_year"),
+            "series_position": entry.get("position"),
+            "_users": book.get("users_count") or 0,
+        })
+
+    # Collapse integer-position ties to the most-shelved row (the canonical
+    # entry dwarfs stray editions that escaped the canonical_id filter).
+    by_pos: dict = {}
+    unpositioned = []
+    for b in books:
+        pos = b["series_position"]
+        if pos is None:
+            unpositioned.append(b)
+        elif pos not in by_pos or b["_users"] > by_pos[pos]["_users"]:
+            by_pos[pos] = b
+    books = list(by_pos.values()) + unpositioned
+
+    max_users = max((b["_users"] for b in books), default=0)
+    floor = max_users * 0.01
+    books = [b for b in books if b["_users"] >= floor]
+
+    for b in books:
+        del b["_users"]
+    books.sort(key=lambda b: (b["series_position"] is None, b["series_position"] or 0))
+    return books
+
+
+async def get_series_books(series_name: str, token: str, client: httpx.AsyncClient | None = None) -> list[dict] | None:
+    """Fetch all books in a named series from Hardcover, ordered by position.
+
+    Returns None when the series can't be found or the API fails — callers
+    must treat that as "couldn't check", not "series is complete".
+
+    Tries two query shapes (the exact root exposure of the join table isn't
+    documented): root book_series filtered through the series relationship,
+    then a series-rooted fallback.
+    """
+    book_fields = """
+          book {
+            id
+            title
+            release_year
+            cached_image
+            canonical_id
+            compilation
+            users_count
+            contributions { author { name } }
+          }
+    """
+
+    query_root = f"""
+    query ($name: String!) {{
+      book_series(
+        where: {{ series: {{ name: {{ _eq: $name }} }} }},
+        order_by: {{ position: asc }},
+        limit: 100
+      ) {{
+          position
+          {book_fields}
+      }}
+    }}
+    """
+    data = await _graphql(query_root, {"name": series_name}, token=token, client=client)
+    if data and data.get("book_series"):
+        return _parse_series_entries(data["book_series"]) or None
+
+    query_fallback = f"""
+    query ($name: String!) {{
+      series(where: {{ name: {{ _eq: $name }} }}, limit: 1) {{
+        name
+        book_series(order_by: {{ position: asc }}, limit: 100) {{
+          position
+          {book_fields}
+        }}
+      }}
+    }}
+    """
+    data = await _graphql(query_fallback, {"name": series_name}, token=token, client=client)
+    if data and data.get("series"):
+        entries = (data["series"][0] or {}).get("book_series") or []
+        return _parse_series_entries(entries) or None
+
+    return None
+
+
+async def get_series_description(series_name: str, token: str, client: httpx.AsyncClient | None = None) -> str | None:
+    """Fetch a series' own synopsis from Hardcover, if any.
+
+    Deliberately separate from get_series_books rather than threading a second
+    return value through its intricate parsing pipeline (_parse_series_entries).
+    Best-effort only: schema drift (Hardcover rejects the `description` field),
+    a lookup failure, or a missing/blank synopsis all fall through to None via
+    _graphql's existing error handling — never raises, and never disturbs the
+    book-listing completeness check.
+
+    Hardcover routinely carries SEVERAL series rows under the same name (three
+    "Hyperion Cantos", three "Dune", ...), and usually only one of them — not
+    necessarily the first — has a description. So fetch the matches and take the
+    first non-empty one rather than trusting `limit: 1`; verified against a real
+    library where limit-1 missed a synopsis that did exist.
+
+    Returns None when no match has a description. Most Hardcover series simply
+    have none (44 of 49 in that same library), so a None here is the normal
+    case, not a malfunction — callers should say so rather than reporting an
+    error.
+    """
+    query = """
+    query ($name: String!) {
+      series(where: { name: { _eq: $name } }, limit: 25) {
+        description
+      }
+    }
+    """
+    data = await _graphql(query, {"name": series_name}, token=token, client=client)
+    if not data or not data.get("series"):
+        return None
+    for entry in data["series"]:
+        description = (entry or {}).get("description")
+        if isinstance(description, str) and description.strip():
+            return description.strip()
+    return None

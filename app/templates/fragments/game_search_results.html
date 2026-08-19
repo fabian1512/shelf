@@ -19,7 +19,7 @@
             {% endif %}
         </div>
         <form hx-post="/api/games/add" hx-target="#scan-results" hx-swap="afterbegin"
-              hx-on::after-request="if(event.detail.successful) { var si = document.getElementById('title-search-input') || document.getElementById('game-search-input'); if(si) si.value = ''; var sr = document.getElementById('title-search-results') || document.getElementById('game-search-results'); if(sr) sr.innerHTML = ''; }">
+              data-after-request="clear-title-search">
             <input type="hidden" name="igdb_id" value="{{ game.igdb_id }}">
             <input type="hidden" name="platform" class="game-platform-sync" value="{{ platform }}">
             <input type="hidden" name="location_id" class="game-loc-sync"
@@ -32,17 +32,6 @@
     </div>
     {% endfor %}
 </div>
-<script>
-// Sync location and platform values from main form into game search results
-var loc = document.getElementById('location');
-var plat = document.getElementById('platform');
-document.querySelectorAll('.game-loc-sync').forEach(function(el) {
-    if (loc) el.value = loc.value;
-});
-document.querySelectorAll('.game-platform-sync').forEach(function(el) {
-    if (plat) el.value = plat.value;
-});
-</script>
 {% else %}
 <p class="text-sm text-shelf-muted">No games found. Try a different title or remove the platform filter.</p>
 {% endif %}

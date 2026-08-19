@@ -3,7 +3,7 @@
 {% block content %}
 <div class="max-w-4xl mx-auto">
     <!-- Back link -->
-    <a href="/browse" class="text-shelf-muted hover:text-shelf-text text-sm mb-4 inline-block">&larr; Back to collection</a>
+    <a href="{{ back.path }}" class="text-shelf-muted hover:text-shelf-text text-sm mb-4 inline-block">&larr; {{ back.label }}</a>
 
     <div class="bg-shelf-card rounded-xl border border-shelf-border p-6">
         <div class="flex flex-col sm:flex-row gap-6">
@@ -17,7 +17,7 @@
                         <span>No Cover</span>
                         <div class="flex flex-col gap-1">
                             <button hx-post="/api/items/{{ item.id }}/retry-cover" hx-swap="none"
-                                    hx-on::after-request="if(event.detail.successful) location.reload()"
+                                    data-after-request="reload"
                                     class="text-xs px-3 py-1 bg-shelf-accent/20 text-shelf-accent2 rounded hover:bg-shelf-accent/30 transition-colors">
                                 Retry ISBN
                             </button>
@@ -72,17 +72,38 @@
                     {% if item.source %}
                     <div><span class="text-shelf-muted">Source:</span> {{ item.source }}</div>
                     {% endif %}
-                    {% if item.estimated_value %}
+                    {% if item.manual_value is not none %}
+                    <div><span class="text-shelf-muted">Value:</span> <span class="text-shelf-success">${{ "%.2f"|format(item.manual_value) }}</span> <span class="text-xs text-shelf-muted">(manual)</span></div>
+                    {% elif item.estimated_value %}
                     <div><span class="text-shelf-muted">Est. Value:</span> <span class="text-shelf-success">${{ "%.2f"|format(item.estimated_value) }}</span></div>
                     {% endif %}
                 </div>
 
                 {% if item.description %}
-                <div class="text-sm text-shelf-muted leading-relaxed mb-6">
+                <div class="mb-6" x-data="{ expanded: false }">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-shelf-muted mb-2">Synopsis</h3>
                     {% set clean_desc = item.description|strip_html %}
-                    <p>{{ clean_desc[:500] }}{% if clean_desc|length > 500 %}...{% endif %}</p>
+                    <div class="text-sm text-shelf-text leading-relaxed whitespace-pre-line"
+                         :class="expanded ? '' : 'line-clamp-5'">{{ clean_desc }}</div>
+                    {% if clean_desc|length > 350 %}
+                    <button @click="expanded = !expanded"
+                            class="mt-1.5 text-xs text-shelf-accent2 hover:text-shelf-accent transition-colors"
+                            x-text="expanded ? 'Show less' : 'Read more'"></button>
+                    {% endif %}
+                </div>
+                {% elif user and user.role in ('admin', 'editor') and item.media_type in ('book', 'ebook', 'audiobook', 'kids_book') %}
+                <div class="mb-6" x-data="synopsisFetcher" data-item-id="{{ item.id }}">
+                    <button @click="fetchSynopsis"
+                            :disabled="fetching"
+                            class="inline-flex items-center gap-1 px-3 py-1.5 bg-shelf-hover text-shelf-muted rounded-lg text-sm hover:bg-shelf-border hover:text-shelf-text transition-colors disabled:opacity-50">
+                        <span x-show="!fetching">Fetch synopsis</span>
+                        <span x-show="fetching">Searching&hellip;</span>
+                    </button>
+                    <p x-show="failed" x-cloak class="text-xs text-shelf-muted mt-1.5">No synopsis found on Open Library or Google Books.</p>
                 </div>
                 {% endif %}
+
+                {% include "fragments/item_tags.html" %}
 
                 {% if item.notes %}
                 <div class="text-sm bg-shelf-bg rounded-lg p-3 mb-6">
@@ -102,8 +123,8 @@
 
                 <!-- Hardcover Sync -->
                 {% if has_hardcover %}
-                <div class="mb-4" x-data="{ hcPushing: false, hcResult: null }">
-                    <button @click="hcPushing=true; hcResult=null; fetch('/api/hardcover/push/{{ item.id }}',{method:'POST'}).then(r=>r.json()).then(d=>{hcResult=d; hcPushing=false; if(d.ok) showToast('Synced to Hardcover')}).catch(()=>{hcResult={ok:false,message:'Connection failed'}; hcPushing=false})"
+                <div class="mb-4" x-data="hardcoverPush" data-item-id="{{ item.id }}">
+                    <button @click="push"
                             :disabled="hcPushing"
                             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm transition-colors
                                    {% if item.hardcover_user_book_id %}bg-shelf-success/20 text-shelf-success hover:bg-shelf-success/30
@@ -120,13 +141,25 @@
                 </div>
                 {% endif %}
 
+                <!-- Also in Audiobookshelf (linked digital copy, direct deep link) -->
+                {% if not abs_url and linked_abs_items %}
+                <div class="mb-4">
+                    {% for la in linked_abs_items %}
+                    <a href="{{ la.abs_url }}" target="_blank" rel="noopener"
+                       class="inline-flex items-center gap-1 px-3 py-1.5 bg-shelf-accent/20 text-shelf-accent2 rounded-lg text-sm hover:bg-shelf-accent/30 transition-colors mr-2">
+                        {% if la.media_type == 'ebook' %}&#128214;{% else %}&#9654;{% endif %} Also in Audiobookshelf ({{ media_types.get(la.media_type, la.media_type) }})
+                    </a>
+                    {% endfor %}
+                </div>
+                {% endif %}
+
                 <!-- Linked Items (other formats) -->
                 {% if linked_items %}
                 <div class="mb-4">
                     <p class="text-xs text-shelf-muted mb-1">Also available as:</p>
                     <div class="flex flex-wrap gap-2">
                         {% for li in linked_items %}
-                        <a href="/item/{{ li.id }}" class="px-2 py-1 bg-shelf-hover rounded text-xs text-shelf-text hover:bg-shelf-border transition-colors">
+                        <a href="/item/{{ li.id }}{% if back.key %}?from={{ back.key }}{% endif %}" class="px-2 py-1 bg-shelf-hover rounded text-xs text-shelf-text hover:bg-shelf-border transition-colors">
                             {{ media_types.get(li.media_type, li.media_type) }}
                         </a>
                         {% endfor %}
@@ -207,12 +240,12 @@
                 <!-- Actions -->
                 <div class="flex gap-3">
                     {% if user and user.role in ('admin', 'editor') %}
-                    <a href="/item/{{ item.id }}/edit" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
+                    <a href="/item/{{ item.id }}/edit{% if back.key %}?from={{ back.key }}{% endif %}" class="px-4 py-2 bg-shelf-accent text-white rounded-lg text-sm hover:bg-shelf-accent2 transition-colors">
                         Edit
                     </a>
                     {% endif %}
                     {% if user and user.role in ('admin', 'editor') %}
-                    <button hx-delete="/api/items/{{ item.id }}" hx-confirm="Delete '{{ item.title }}'?" hx-on::after-request="if(event.detail.successful) window.location='/browse'"
+                    <button hx-delete="/api/items/{{ item.id }}" hx-confirm="Delete '{{ item.title }}'?" data-after-request="goto-browse"
                             class="px-4 py-2 bg-shelf-error/20 text-shelf-error rounded-lg text-sm hover:bg-shelf-error/30 transition-colors">
                         Delete
                     </button>

@@ -1,20 +1,24 @@
 import asyncio
 import json
 import logging
+import sqlite3
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Form
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.responses import StreamingResponse
 
+from app import nav
 from app.auth import require_role
 
 logger = logging.getLogger(__name__)
 from app.config import MEDIA_TYPES, HTTP_TIMEOUT, DEFAULT_PAGE_SIZE
-from app.database import get_db, get_setting, get_game_platforms
+from app.database import get_db, get_setting, get_game_platforms, gc_orphaned_series_meta
+from app.routers.series import MAX_SERIES_NAME
 from app.services import isbn as isbn_svc
 from app.services import openlibrary, googlebooks, hardcover, covers
 from app.services import upc as upc_svc, tmdb, igdb
+from app.services import synopsis as synopsis_svc
 
 router = APIRouter(prefix="/api")
 
@@ -128,11 +132,60 @@ async def _fetch_preview_cover(isbn13: str, client: httpx.AsyncClient) -> str | 
     return None
 
 
+def _manual_form_locations():
+    """Shelf options for the manual-add form's location picker (#19).
+
+    Only the scan_result.html branches that render the manual entry form
+    (status == 'not_found') need this — every other render of that fragment
+    shows a status card with no form.
+    """
+    with get_db() as db:
+        return db.execute("SELECT id, name FROM locations ORDER BY sort_order, name").fetchall()
+
+
+def _find_duplicate_item(db, isbn13: str | None, upc_code: str | None, media_type: str) -> dict | None:
+    """Existing item carrying this barcode for this media type, if any.
+
+    Mirrors the two constraints an items insert can trip — UNIQUE(isbn,
+    media_type) and the partial unique index on (upc, media_type) — so a
+    caller can report a duplicate instead of letting IntegrityError escape.
+    """
+    if isbn13:
+        row = db.execute(
+            "SELECT id, title FROM items WHERE isbn = ? AND media_type = ?",
+            (isbn13, media_type),
+        ).fetchone()
+        if row:
+            return dict(row)
+    if upc_code:
+        row = db.execute(
+            "SELECT id, title FROM items WHERE upc = ? AND media_type = ?",
+            (upc_code, media_type),
+        ).fetchone()
+        if row:
+            return dict(row)
+        # Rows written before #20 kept the barcode in items.isbn, zero-padded
+        # by to_isbn13() — the same canonical form normalize_upc() produces,
+        # so this matches them exactly. Migration 21 re-files them, but it
+        # skips any row whose move would collide, and an older instance may
+        # still share the database. No real ISBN can land here: ISBN-13 is
+        # always 978/979, which detect_barcode_type() classifies as an ISBN.
+        row = db.execute(
+            "SELECT id, title FROM items WHERE isbn = ? AND media_type = ?",
+            (upc_code, media_type),
+        ).fetchone()
+        if row:
+            return dict(row)
+    return None
+
+
 def _find_item_by_barcode(raw: str) -> dict | None:
     """Find an existing item by ISBN or UPC barcode. Returns dict or None."""
-    isbn13 = isbn_svc.to_isbn13(raw)
     barcode_type = upc_svc.detect_barcode_type(raw)
-    upc_norm = upc_svc.normalize_barcode(raw) if barcode_type == "upc" else None
+    # to_isbn13() zero-pads a UPC-A into an ISBN-shaped string, so a UPC must
+    # not be looked up against items.isbn — that is what mis-filed them (#20).
+    isbn13 = isbn_svc.to_isbn13(raw) if barcode_type != "upc" else None
+    upc_norm = upc_svc.normalize_upc(raw) if barcode_type == "upc" else None
 
     with get_db() as db:
         if isbn13:
@@ -409,39 +462,56 @@ async def scan_isbn(
         hc_token = get_setting(db, "hardcover_token") or None
 
     logger.info("Scanning ISBN %s (type=%s, mode=%s)", isbn13, media_type, mode)
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        metadata, source, hc_ids = await _lookup_metadata(isbn13, hc_token, client)
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            metadata, source, hc_ids = await _lookup_metadata(isbn13, hc_token, client)
 
-        if not metadata:
-            preview_cover = await _fetch_preview_cover(isbn13, client)
-            _log_scan(isbn13, media_type, "not_found", mode=mode)
-            return templates.TemplateResponse(
-                request, "fragments/scan_result.html",
-                {
-                    "status": "not_found", "isbn": isbn13, "media_type": media_type,
-                    "message": "Not found — add manually below",
-                    "preview_cover": preview_cover,
-                },
+            if not metadata:
+                preview_cover = await _fetch_preview_cover(isbn13, client)
+                _log_scan(isbn13, media_type, "not_found", mode=mode)
+                return templates.TemplateResponse(
+                    request, "fragments/scan_result.html",
+                    {
+                        "status": "not_found", "isbn": isbn13, "media_type": media_type,
+                        "message": "Not found — add manually below",
+                        "preview_cover": preview_cover,
+                        "locations": _manual_form_locations(),
+                    },
+                )
+
+            item_id = _save_item(metadata, isbn13, media_type, location_id, source, hc_ids)
+
+            # Wishlist mode: set owned = 0
+            if mode == "wishlist":
+                with get_db() as db:
+                    db.execute("UPDATE items SET owned = 0 WHERE id = ?", (item_id,))
+
+            # Download cover
+            hc_cover = metadata.get("cover_url") if source == "hardcover" else hc_ids.get("cover_url")
+            cover_path = await covers.download_cover(
+                item_id, isbn13,
+                metadata.get("cover_url") if source != "hardcover" else None,
+                metadata.get("cover_id"), client,
+                hardcover_cover_url=hc_cover,
             )
+            if cover_path:
+                with get_db() as db:
+                    db.execute("UPDATE items SET cover_path = ? WHERE id = ?", (cover_path, item_id))
 
-        item_id = _save_item(metadata, isbn13, media_type, location_id, source, hc_ids)
-
-        # Wishlist mode: set owned = 0
-        if mode == "wishlist":
-            with get_db() as db:
-                db.execute("UPDATE items SET owned = 0 WHERE id = ?", (item_id,))
-
-        # Download cover
-        hc_cover = metadata.get("cover_url") if source == "hardcover" else hc_ids.get("cover_url")
-        cover_path = await covers.download_cover(
-            item_id, isbn13,
-            metadata.get("cover_url") if source != "hardcover" else None,
-            metadata.get("cover_id"), client,
-            hardcover_cover_url=hc_cover,
+    except httpx.TimeoutException:
+        logger.warning("Timeout looking up ISBN %s", isbn13)
+        _log_scan(isbn13, media_type, "error", mode=mode)
+        return templates.TemplateResponse(
+            request, "fragments/scan_result.html",
+            {"status": "error", "isbn": isbn13, "message": "Metadata lookup timed out — try again"},
         )
-        if cover_path:
-            with get_db() as db:
-                db.execute("UPDATE items SET cover_path = ? WHERE id = ?", (cover_path, item_id))
+    except httpx.NetworkError:
+        logger.warning("Network error looking up ISBN %s", isbn13)
+        _log_scan(isbn13, media_type, "error", mode=mode)
+        return templates.TemplateResponse(
+            request, "fragments/scan_result.html",
+            {"status": "error", "isbn": isbn13, "message": "Network error during lookup — check connectivity"},
+        )
 
     status = "wishlisted" if mode == "wishlist" else "added"
     _log_scan(isbn13, media_type, status, item_id, mode)
@@ -478,22 +548,73 @@ async def manual_add(request: Request, _=Depends(require_role("editor"))):
         )
 
     isbn = form.get("isbn", "").strip()
-    isbn13 = isbn_svc.to_isbn13(isbn) if isbn else None
-    isbn10 = isbn_svc.isbn13_to_isbn10(isbn13) if isbn13 else None
     media_type = form.get("media_type", "book")
+
+    # A UPC belongs in items.upc, never in items.isbn (#20). to_isbn13()
+    # will happily zero-pad a 12-digit UPC-A into something ISBN-shaped, so
+    # every manually-added disc and game used to be filed in the wrong
+    # column: the UPC scan path (which reads items.upc) could never find it
+    # again, and scanning the same barcode a second time offered the manual
+    # form again and then tripped UNIQUE(isbn, media_type) with a 500.
+    barcode_type = upc_svc.detect_barcode_type(isbn) if isbn else "unknown"
+    if barcode_type == "upc":
+        upc_code = upc_svc.normalize_upc(isbn)
+        isbn13 = isbn10 = None
+    else:
+        upc_code = None
+        isbn13 = isbn_svc.to_isbn13(isbn) if isbn else None
+        isbn10 = isbn_svc.isbn13_to_isbn10(isbn13) if isbn13 else None
     pub_year = form.get("publish_year")
     platform = form.get("platform") or None
+
+    # #19 "copy from" prefill: series_name + location_id are optional and
+    # only reach here if the picker filled them in (or the user typed them).
+    series_name = form.get("series_name", "").strip() or None
+    if series_name and len(series_name) > MAX_SERIES_NAME:
+        series_name = series_name[:MAX_SERIES_NAME]
+    location_id_raw = form.get("location_id")
+    location_id = None
+    if location_id_raw:
+        try:
+            location_id = int(location_id_raw)
+        except (TypeError, ValueError):
+            location_id = None
 
     with get_db() as db:
         if platform and platform not in get_game_platforms(db):
             platform = None
-        cursor = db.execute(
-            """INSERT INTO items (title, authors, isbn, isbn10, media_type, publisher,
-               publish_year, platform, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual')""",
-            (title, form.get("authors"), isbn13, isbn10, media_type,
-             form.get("publisher"), int(pub_year) if pub_year else None, platform),
+        if location_id is not None:
+            loc_row = db.execute("SELECT id FROM locations WHERE id = ?", (location_id,)).fetchone()
+            if not loc_row:
+                location_id = None
+        existing = _find_duplicate_item(db, isbn13, upc_code, media_type)
+        if existing is None:
+            try:
+                cursor = db.execute(
+                    """INSERT INTO items (title, authors, isbn, isbn10, upc, media_type,
+                       publisher, publish_year, platform, series_name, location_id, source)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')""",
+                    (title, form.get("authors"), isbn13, isbn10, upc_code, media_type,
+                     form.get("publisher"), int(pub_year) if pub_year else None, platform,
+                     series_name, location_id),
+                )
+                item_id = cursor.lastrowid
+            except sqlite3.IntegrityError:
+                # Lost a race with a concurrent add, or the barcode is on a row
+                # filed before the #20 re-file migration. Either way the user
+                # gets the duplicate card rather than a 500.
+                existing = _find_duplicate_item(db, isbn13, upc_code, media_type)
+                if existing is None:
+                    raise
+
+    if existing:
+        code = isbn13 or upc_code or ""
+        _log_scan(code, media_type, "duplicate", existing["id"])
+        return templates.TemplateResponse(
+            request, "fragments/scan_result.html",
+            {"status": "duplicate", "isbn": code, "title": existing["title"],
+             "item_id": existing["id"]},
         )
-        item_id = cursor.lastrowid
 
     # Handle cover upload
     cover_path = None
@@ -519,13 +640,13 @@ async def manual_add(request: Request, _=Depends(require_role("editor"))):
         with get_db() as db:
             db.execute("UPDATE items SET cover_path = ? WHERE id = ?", (cover_path, item_id))
 
-    _log_scan(isbn13 or "", media_type, "added", item_id)
+    _log_scan(isbn13 or upc_code or "", media_type, "added", item_id)
 
     resp = templates.TemplateResponse(
         request, "fragments/scan_result.html",
         {
             "status": "added",
-            "isbn": isbn13 or "",
+            "isbn": isbn13 or upc_code or "",
             "title": title,
             "authors": form.get("authors"),
             "cover_path": cover_path,
@@ -536,6 +657,52 @@ async def manual_add(request: Request, _=Depends(require_role("editor"))):
     )
     resp.headers["HX-Trigger"] = _toast_header(f"Added: {title[:50]}")
     return resp
+
+
+@router.get("/items/suggest")
+async def suggest_items(q: str = "", _=Depends(require_role("editor"))):
+    """Title-prefix suggestions for the manual-add "copy from" picker (#19).
+
+    JSON only (no HTMX fragment) — the picker is a small Alpine dropdown, not
+    a server-rendered list.
+    """
+    q = q.strip()[:200]
+    if not q:
+        return JSONResponse([])
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT id, title, authors FROM items WHERE title LIKE ? "
+            "ORDER BY title COLLATE NOCASE LIMIT 10",
+            (f"{q}%",),
+        ).fetchall()
+    return JSONResponse([{"id": r["id"], "title": r["title"], "authors": r["authors"]} for r in rows])
+
+
+@router.get("/items/{item_id}/copy-template")
+async def copy_template(item_id: int, _=Depends(require_role("editor"))):
+    """Copyable-field subset of an item for manual-add prefill (#19).
+
+    Explicitly excludes title, isbn/upc, cover, reading status, value, and
+    notes — those are identity/state, not template, fields. Keep this key
+    set in sync with docs/plan-issues-15-18-19-quick-wins.md section B.
+    """
+    with get_db() as db:
+        row = db.execute(
+            """SELECT authors, publisher, publish_year, media_type, platform,
+               series_name, location_id FROM items WHERE id = ?""",
+            (item_id,),
+        ).fetchone()
+    if not row:
+        return JSONResponse({"error": "Not found"}, status_code=404)
+    return JSONResponse({
+        "authors": row["authors"],
+        "publisher": row["publisher"],
+        "publish_year": row["publish_year"],
+        "media_type": row["media_type"],
+        "platform": row["platform"],
+        "series_name": row["series_name"],
+        "location_id": row["location_id"],
+    })
 
 
 @router.get("/search")
@@ -550,30 +717,48 @@ async def search_items(
     reading_status: str = "",
     owned: str = "",
     lent_out: str = "",
+    tag: str = "",
+    view: str = "",
     page: int = 1,
     per_page: int = DEFAULT_PAGE_SIZE,
     _=Depends(require_role("viewer")),
 ):
     """Search/filter items. Returns HTMX fragment of item cards."""
     templates = request.app.state.templates
-    conditions = []
-    params: list = []
+
+    # Truncate search query to prevent slow LIKE scans
+    q = q[:200] if q else ""
 
     mt = media_type or media_type_filter
     loc = location or location_filter
 
+    # Build conditions in groups so we can compute cross-filter counts
+    base_conds = []  # search + location + reading_status + lent_out + tag
+    base_params: list = []
     if q:
-        conditions.append("(i.title LIKE ? OR i.authors LIKE ? OR i.isbn LIKE ? OR i.narrator LIKE ?)")
-        params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
+        base_conds.append("(i.title LIKE ? OR i.authors LIKE ? OR i.isbn LIKE ? OR i.narrator LIKE ?)")
+        base_params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
+    if loc:
+        base_conds.append("i.location_id = ?")
+        base_params.append(int(loc))
+    if reading_status:
+        base_conds.append("i.reading_status = ?")
+        base_params.append(reading_status)
+    if lent_out == "1":
+        base_conds.append("i.id IN (SELECT item_id FROM checkouts WHERE checked_in IS NULL)")
+    if tag:
+        base_conds.append(
+            "i.id IN (SELECT it.item_id FROM item_tags it "
+            "JOIN tags t ON it.tag_id = t.id WHERE t.name = ?)"
+        )
+        base_params.append(tag)
+
+    # Full conditions = base + type + owned
+    conditions = list(base_conds)
+    params = list(base_params)
     if mt:
         conditions.append("i.media_type = ?")
         params.append(mt)
-    if loc:
-        conditions.append("i.location_id = ?")
-        params.append(int(loc))
-    if reading_status:
-        conditions.append("i.reading_status = ?")
-        params.append(reading_status)
     if owned == "1":
         conditions.append("i.owned = 1")
     elif owned == "0":
@@ -590,12 +775,162 @@ async def search_items(
             f"SELECT COUNT(*) as c FROM items i {where}", params
         ).fetchone()["c"]
 
+        from app.routers.checkouts import OVERDUE_CONDITION, get_overdue_days
         items = db.execute(
-            f"SELECT i.*, l.name as location_name FROM items i "
+            f"SELECT i.*, l.name as location_name, "
+            f"(SELECT b.name FROM checkouts c JOIN borrowers b ON c.borrower_id = b.id "
+            f" WHERE c.item_id = i.id AND c.checked_in IS NULL LIMIT 1) AS lent_to, "
+            f"(SELECT 1 FROM checkouts c WHERE c.item_id = i.id AND {OVERDUE_CONDITION} LIMIT 1) AS lent_overdue "
+            f"FROM items i "
             f"LEFT JOIN locations l ON i.location_id = l.id "
             f"{where} ORDER BY {order_clause} LIMIT ? OFFSET ?",
-            params + [per_page, offset],
+            [get_overdue_days(db)] + params + [per_page, offset],
         ).fetchall()
+
+        # Cross-filter counts for dropdowns (page 1 only)
+        filter_counts = None
+        if page <= 1:
+            # Type counts: base + owned (no type filter)
+            type_conds = list(base_conds)
+            type_params = list(base_params)
+            if owned == "1":
+                type_conds.append("i.owned = 1")
+            elif owned == "0":
+                type_conds.append("i.owned = 0")
+            type_where = "WHERE " + " AND ".join(type_conds) if type_conds else ""
+            type_counts = {
+                row["media_type"]: row["c"]
+                for row in db.execute(
+                    f"SELECT media_type, COUNT(*) as c FROM items i {type_where} GROUP BY media_type",
+                    type_params,
+                ).fetchall()
+            }
+            type_total = sum(type_counts.values())
+
+            # Owned/wishlist counts: base + type (no owned filter)
+            own_conds = list(base_conds)
+            own_params = list(base_params)
+            if mt:
+                own_conds.append("i.media_type = ?")
+                own_params.append(mt)
+            own_where = "WHERE " + " AND ".join(own_conds) if own_conds else ""
+            owned_count = db.execute(
+                f"SELECT COUNT(*) as c FROM items i {own_where} AND i.owned = 1"
+                if own_where else "SELECT COUNT(*) as c FROM items i WHERE i.owned = 1",
+                own_params,
+            ).fetchone()["c"]
+            wishlist_count = db.execute(
+                f"SELECT COUNT(*) as c FROM items i {own_where} AND i.owned = 0"
+                if own_where else "SELECT COUNT(*) as c FROM items i WHERE i.owned = 0",
+                own_params,
+            ).fetchone()["c"]
+
+            # Location counts: all filters EXCEPT location
+            loc_conds: list[str] = []
+            loc_params: list = []
+            if q:
+                loc_conds.append("(i.title LIKE ? OR i.authors LIKE ? OR i.isbn LIKE ? OR i.narrator LIKE ?)")
+                loc_params.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
+            if reading_status:
+                loc_conds.append("i.reading_status = ?")
+                loc_params.append(reading_status)
+            if lent_out == "1":
+                loc_conds.append("i.id IN (SELECT item_id FROM checkouts WHERE checked_in IS NULL)")
+            if tag:
+                loc_conds.append(
+                    "i.id IN (SELECT it.item_id FROM item_tags it "
+                    "JOIN tags t ON it.tag_id = t.id WHERE t.name = ?)"
+                )
+                loc_params.append(tag)
+            if mt:
+                loc_conds.append("i.media_type = ?")
+                loc_params.append(mt)
+            if owned == "1":
+                loc_conds.append("i.owned = 1")
+            elif owned == "0":
+                loc_conds.append("i.owned = 0")
+            loc_where = "WHERE " + " AND ".join(loc_conds) if loc_conds else ""
+            location_counts = {
+                row["location_id"]: row["c"]
+                for row in db.execute(
+                    f"SELECT location_id, COUNT(*) as c FROM items i {loc_where}"
+                    + (" AND" if loc_where else " WHERE")
+                    + " location_id IS NOT NULL GROUP BY location_id",
+                    loc_params,
+                ).fetchall()
+            }
+            no_location_count = db.execute(
+                f"SELECT COUNT(*) as c FROM items i {loc_where}"
+                + (" AND" if loc_where else " WHERE")
+                + " location_id IS NULL",
+                loc_params,
+            ).fetchone()["c"]
+
+            # Reading status counts: all filters EXCEPT reading_status
+            rs_conds: list[str] = list(conditions)
+            rs_params: list = list(params)
+            # Remove reading_status condition if present
+            if reading_status and "i.reading_status = ?" in rs_conds:
+                idx = rs_conds.index("i.reading_status = ?")
+                rs_conds.pop(idx)
+                # Find the corresponding param — it's at the same position
+                # in base_params, which maps to the same offset in full params
+                # since base_conds come first. Easier: rebuild without it.
+                rs_conds_clean: list[str] = []
+                rs_params_clean: list = []
+                if q:
+                    rs_conds_clean.append("(i.title LIKE ? OR i.authors LIKE ? OR i.isbn LIKE ? OR i.narrator LIKE ?)")
+                    rs_params_clean.extend([f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"])
+                if loc:
+                    rs_conds_clean.append("i.location_id = ?")
+                    rs_params_clean.append(int(loc))
+                if lent_out == "1":
+                    rs_conds_clean.append("i.id IN (SELECT item_id FROM checkouts WHERE checked_in IS NULL)")
+                if tag:
+                    rs_conds_clean.append(
+                        "i.id IN (SELECT it.item_id FROM item_tags it "
+                        "JOIN tags t ON it.tag_id = t.id WHERE t.name = ?)"
+                    )
+                    rs_params_clean.append(tag)
+                if mt:
+                    rs_conds_clean.append("i.media_type = ?")
+                    rs_params_clean.append(mt)
+                if owned == "1":
+                    rs_conds_clean.append("i.owned = 1")
+                elif owned == "0":
+                    rs_conds_clean.append("i.owned = 0")
+                rs_conds = rs_conds_clean
+                rs_params = rs_params_clean
+            rs_where = "WHERE " + " AND ".join(rs_conds) if rs_conds else ""
+            reading_status_counts = {
+                row["reading_status"]: row["c"]
+                for row in db.execute(
+                    f"SELECT reading_status, COUNT(*) as c FROM items i {rs_where}"
+                    + (" AND" if rs_where else " WHERE")
+                    + " reading_status IS NOT NULL AND reading_status != '' GROUP BY reading_status",
+                    rs_params,
+                ).fetchall()
+            }
+
+            locations = db.execute(
+                "SELECT * FROM locations ORDER BY sort_order, name"
+            ).fetchall()
+
+            filter_counts = {
+                "type_counts": type_counts,
+                "type_total": type_total,
+                "owned_count": owned_count,
+                "wishlist_count": wishlist_count,
+                "location_counts": location_counts,
+                "no_location_count": no_location_count,
+                "reading_status_counts": reading_status_counts,
+                "locations": locations,
+                "filtered_total": total,
+                "active_type": mt,
+                "active_owned": owned,
+                "active_location": loc,
+                "active_reading_status": reading_status,
+            }
 
     has_more = (offset + per_page) < total
 
@@ -615,40 +950,143 @@ async def search_items(
         qs_parts.append(f"owned={owned}")
     if lent_out:
         qs_parts.append(f"lent_out={lent_out}")
+    if tag:
+        from urllib.parse import quote
+        qs_parts.append(f"tag={quote(tag)}")
+    if view:
+        qs_parts.append(f"view={view}")
     qs_parts.append(f"page={page + 1}")
     load_more_url = "/api/search?" + "&".join(qs_parts)
 
-    # Page 1: full grid wrapper. Page 2+: just cards (appended via outerHTML swap on load-more).
-    template = "fragments/item_grid.html" if page <= 1 else "fragments/item_cards_page.html"
+    # Page 1: full grid wrapper. Page 2+: just cards/rows (appended via outerHTML swap on load-more).
+    if page <= 1:
+        template = "fragments/item_grid.html"
+    elif view == "list":
+        template = "fragments/item_rows_page.html"
+    else:
+        template = "fragments/item_cards_page.html"
 
-    return templates.TemplateResponse(
-        request, template,
-        {
-            "items": items,
-            "media_types": MEDIA_TYPES,
-            "has_more": has_more,
-            "load_more_url": load_more_url,
-            "page": page,
-            "total": total,
-        },
-    )
+    from datetime import datetime, timedelta
+    has_filters = any([q, mt, loc, reading_status, owned, lent_out, tag])
+    ctx = {
+        "items": items,
+        "media_types": MEDIA_TYPES,
+        "has_more": has_more,
+        "load_more_url": load_more_url,
+        "page": page,
+        "total": total,
+        "has_filters": has_filters,
+        "seven_days_ago": (datetime.now(tz=None) - timedelta(days=7)).strftime("%Y-%m-%d"),
+    }
+    if filter_counts:
+        ctx.update(filter_counts)
+
+    return templates.TemplateResponse(request, template, ctx)
+
+
+@router.post("/items/bulk-update")
+async def bulk_update(request: Request, _=Depends(require_role("admin"))):
+    """Bulk update multiple items with the same field values."""
+    data = await request.json()
+    raw_ids = data.get("item_ids", [])
+    updates = data.get("updates", {})
+
+    if not raw_ids or not updates:
+        return {"ok": False, "message": "No items or updates specified"}
+
+    try:
+        item_ids = [int(i) for i in raw_ids]
+    except (ValueError, TypeError):
+        return {"ok": False, "message": "Invalid item IDs"}
+
+    allowed = {"media_type", "location_id", "reading_status", "owned", "series_name"}
+    filtered = {k: v for k, v in updates.items() if k in allowed}
+    if not filtered:
+        return {"ok": False, "message": "No valid fields to update"}
+
+    if "series_name" in filtered:
+        if filtered["series_name"] == "__clear__":
+            filtered["series_name"] = None
+        elif not str(filtered["series_name"]).strip():
+            return {"ok": False, "message": "Series name cannot be empty"}
+
+    placeholders = ",".join("?" for _ in item_ids)
+    set_clause = ", ".join(f"{k} = ?" for k in filtered)
+
+    with get_db() as db:
+        old_series_names = []
+        if "series_name" in filtered:
+            old_series_names = [
+                r["series_name"] for r in db.execute(
+                    f"SELECT DISTINCT series_name FROM items WHERE id IN ({placeholders})",
+                    item_ids,
+                ).fetchall()
+            ]
+
+        db.execute(
+            f"UPDATE items SET {set_clause}, updated_at = datetime('now') WHERE id IN ({placeholders})",
+            list(filtered.values()) + item_ids,
+        )
+
+        if old_series_names:
+            gc_orphaned_series_meta(db, *old_series_names)
+
+    return {"ok": True, "updated": len(item_ids)}
+
+
+@router.post("/items/merge")
+async def merge_items(request: Request, _=Depends(require_role("admin"))):
+    """Merge multiple items into one, keeping the first as primary."""
+    data = await request.json()
+    try:
+        keep_id = int(data.get("keep_id", 0))
+        merge_ids = [int(i) for i in data.get("merge_ids", [])]
+    except (ValueError, TypeError):
+        return {"ok": False, "message": "Invalid item IDs"}
+
+    if not keep_id or not merge_ids:
+        return {"ok": False, "message": "Specify keep_id and merge_ids"}
+
+    with get_db() as db:
+        primary = db.execute("SELECT * FROM items WHERE id = ?", (keep_id,)).fetchone()
+        if not primary:
+            return {"ok": False, "message": "Primary item not found"}
+
+        _MERGE_FILLABLE = frozenset(["subtitle", "authors", "publisher", "publish_year", "page_count",
+                                      "description", "series_name", "narrator", "isbn"])
+        for mid in merge_ids:
+            other = db.execute("SELECT * FROM items WHERE id = ?", (mid,)).fetchone()
+            if not other:
+                continue
+            for field in _MERGE_FILLABLE:
+                if not primary[field] and other[field]:
+                    db.execute(f"UPDATE items SET {field} = ? WHERE id = ?", (other[field], keep_id))
+
+            db.execute("UPDATE scan_log SET item_id = ? WHERE item_id = ?", (keep_id, mid))
+            db.execute("UPDATE reading_log SET item_id = ? WHERE item_id = ?", (keep_id, mid))
+            db.execute("DELETE FROM items WHERE id = ?", (mid,))
+
+    return {"ok": True, "merged": len(merge_ids)}
 
 
 @router.post("/items/{item_id}")
 async def update_item(request: Request, item_id: int, _=Depends(require_role("editor"))):
     form = await request.form()
+    back_key = nav.back_target(form.get("from"))["key"]
+    redirect_url = f"/item/{item_id}" + (f"?from={back_key}" if back_key else "")
     fields = {}
     for key in ("title", "subtitle", "authors", "isbn", "media_type", "publisher",
                 "publish_year", "page_count", "description", "series_name",
                 "series_position", "narrator", "duration_mins", "location_id", "notes",
-                "reading_status", "date_started", "date_finished", "owned", "platform"):
+                "reading_status", "date_started", "date_finished", "owned", "platform",
+                "manual_value"):
         val = form.get(key)
         if val is not None:
             if val == "" and key != "owned":
                 fields[key] = None
             elif key in ("publish_year", "page_count", "duration_mins", "location_id"):
                 fields[key] = int(val) if val else None
-            elif key == "series_position":
+            elif key in ("series_position", "manual_value"):
                 fields[key] = float(val) if val else None
             elif key == "owned":
                 fields[key] = int(val) if val else 0
@@ -666,19 +1104,33 @@ async def update_item(request: Request, item_id: int, _=Depends(require_role("ed
 
     if not fields:
         from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=f"/item/{item_id}", status_code=303)
+        return RedirectResponse(url=redirect_url, status_code=303)
 
     set_clause = ", ".join(f"{k} = ?" for k in fields)
     values = list(fields.values()) + [item_id]
 
     with get_db() as db:
+        old_series_name = None
+        if "series_name" in fields:
+            row = db.execute(
+                "SELECT series_name FROM items WHERE id = ?", (item_id,)
+            ).fetchone()
+            old_series_name = row["series_name"] if row else None
+
         db.execute(
             f"UPDATE items SET {set_clause}, updated_at = datetime('now') WHERE id = ?",
             values,
         )
 
+        # Guarded: `fields` only carries series_name when the form submitted it
+        # (a cover-only or partial POST omits it entirely).
+        if "series_name" in fields and old_series_name:
+            new_series_name = fields["series_name"]
+            if old_series_name.strip().casefold() != (new_series_name or "").strip().casefold():
+                gc_orphaned_series_meta(db, old_series_name)
+
     from fastapi.responses import RedirectResponse
-    return RedirectResponse(url=f"/item/{item_id}", status_code=303)
+    return RedirectResponse(url=redirect_url, status_code=303)
 
 
 @router.post("/items/{item_id}/reading-status")
@@ -787,7 +1239,7 @@ async def cover_search(request: Request, item_id: int, _=Depends(require_role("e
     if not item:
         return HTMLResponse("Not found", status_code=404)
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         candidates = await covers.search_cover_by_title(item["title"], item["authors"], client)
 
     return templates.TemplateResponse(
@@ -874,11 +1326,106 @@ async def bulk_retry_covers_stream(request: Request, _=Depends(require_role("adm
                     })
 
             await queue.put({"type": "done", **results})
-        except Exception as e:
-            await queue.put({"type": "error", "message": str(e)})
+        except Exception:
+            logger.exception("Bulk cover retry failed")
+            await queue.put({"type": "error", "message": "Cover retry failed — check server logs"})
 
     async def event_stream():
         task = asyncio.create_task(run_retry())
+        try:
+            while True:
+                msg = await queue.get()
+                yield f"data: {json.dumps(msg)}\n\n"
+                if msg["type"] in ("done", "error"):
+                    break
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/items/{item_id}/fetch-synopsis")
+async def fetch_synopsis(item_id: int, _=Depends(require_role("editor"))):
+    """Look up a description for an item that's missing one."""
+    with get_db() as db:
+        item = db.execute(
+            "SELECT isbn, title, authors FROM items WHERE id = ?", (item_id,)
+        ).fetchone()
+        hc_token = get_setting(db, "hardcover_token")
+    if not item:
+        return {"ok": False, "message": "Item not found"}
+
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        desc = await synopsis_svc.fetch_description(
+            item["isbn"], item["title"], item["authors"], client, hc_token=hc_token)
+
+    if desc:
+        with get_db() as db:
+            db.execute(
+                "UPDATE items SET description = ?, updated_at = datetime('now') WHERE id = ?",
+                (desc, item_id),
+            )
+        return {"ok": True}
+    return {"ok": False, "message": "No synopsis found"}
+
+
+@router.get("/synopses/backfill/stream")
+async def backfill_synopses_stream(request: Request, _=Depends(require_role("admin"))):
+    """SSE endpoint: fetch descriptions for all book-family items missing one."""
+    placeholders = ",".join("?" * len(synopsis_svc.BOOK_MEDIA_TYPES))
+    with get_db() as db:
+        items = db.execute(
+            f"SELECT id, isbn, title, authors FROM items "
+            f"WHERE (description IS NULL OR description = '') "
+            f"AND media_type IN ({placeholders}) ORDER BY id",
+            synopsis_svc.BOOK_MEDIA_TYPES,
+        ).fetchall()
+        hc_token = get_setting(db, "hardcover_token")
+
+    if not items:
+        async def empty_stream():
+            yield f"data: {json.dumps({'type': 'done', 'success': 0, 'failed': 0, 'total': 0})}\n\n"
+        return StreamingResponse(empty_stream(), media_type="text/event-stream")
+
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def run_backfill():
+        results = {"success": 0, "failed": 0, "total": len(items)}
+        try:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                for i, item in enumerate(items, 1):
+                    desc = None
+                    try:
+                        desc = await synopsis_svc.fetch_description(
+                            item["isbn"], item["title"], item["authors"], client,
+                            hc_token=hc_token)
+                    except Exception:
+                        logger.exception("Synopsis fetch failed for item %d", item["id"])
+                    if desc:
+                        with get_db() as db:
+                            db.execute(
+                                "UPDATE items SET description = ?, updated_at = datetime('now') WHERE id = ?",
+                                (desc, item["id"]),
+                            )
+                        results["success"] += 1
+                        status = "found"
+                    else:
+                        results["failed"] += 1
+                        status = "not found"
+
+                    await queue.put({
+                        "type": "progress", "current": i, "total": len(items),
+                        "title": item["title"] or item["isbn"], "status": status,
+                    })
+
+            await queue.put({"type": "done", **results})
+        except Exception:
+            logger.exception("Synopsis backfill failed")
+            await queue.put({"type": "error", "message": "Synopsis backfill failed — check server logs"})
+
+    async def event_stream():
+        task = asyncio.create_task(run_backfill())
         try:
             while True:
                 msg = await queue.get()
@@ -913,7 +1460,7 @@ async def export_csv(_=Depends(require_role("viewer"))):
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["title", "authors", "isbn", "media_type", "platform", "publisher", "publish_year", "page_count", "series_name", "location", "source", "estimated_value"])
+    writer.writerow(["title", "authors", "isbn", "media_type", "platform", "publisher", "publish_year", "page_count", "series_name", "location", "source", "estimated_value", "manual_value"])
 
     with get_db() as db:
         rows = db.execute(
@@ -927,7 +1474,7 @@ async def export_csv(_=Depends(require_role("viewer"))):
             row["title"], row["authors"], row["isbn"], row["media_type"],
             row["platform"], row["publisher"], row["publish_year"], row["page_count"],
             row["series_name"], row["location_name"], row["source"],
-            row["estimated_value"],
+            row["estimated_value"], row["manual_value"],
         ])
 
     output.seek(0)
@@ -940,40 +1487,83 @@ async def export_csv(_=Depends(require_role("viewer"))):
 
 @router.post("/import/csv")
 async def import_csv(request: Request, _=Depends(require_role("admin"))):
-    """Import items from a CSV file upload."""
+    """Import items from a CSV file upload.
+
+    Accepts Shelf's own CSV format plus Goodreads and StoryGraph exports —
+    the source is auto-detected from the header row (see
+    services/reading_imports.py for the column mappings).
+    """
     import csv
     import io
+    import os
+
+    from app.services import reading_imports
 
     form = await request.form()
     mode = form.get("mode", "skip")  # skip or update
+    to_read_wishlist = form.get("to_read_wishlist") in ("1", "true", "on")
+    enrich_covers = form.get("enrich_covers") in ("1", "true", "on")
     csv_file = form.get("file")
     if not csv_file or not hasattr(csv_file, "read"):
         return {"error": "No file uploaded", "imported": 0, "skipped": 0, "errors": []}
 
-    content = (await csv_file.read()).decode("utf-8-sig")
+    raw = await csv_file.read()
+    if len(raw) > 50 * 1024 * 1024:  # 50 MB cap
+        return {"error": "File too large (max 50 MB)", "imported": 0, "skipped": 0, "errors": []}
+    content = raw.decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(content))
 
     # Normalize headers (lowercase, strip)
     if reader.fieldnames:
         reader.fieldnames = [f.strip().lower().replace(" ", "_") for f in reader.fieldnames]
 
+    fmt = reading_imports.detect_format(reader.fieldnames)
+    normalize = reading_imports.NORMALIZERS[fmt]
+    source = "csv_import" if fmt == reading_imports.GENERIC else f"{fmt}_import"
+
     imported = 0
     skipped = 0
     errors = []
+    new_item_ids: list[int] = []
+    seen_in_file: set[tuple[str, str]] = set()
+
+    _CSV_MAX_TEXT = 1000
 
     with get_db() as db:
         for i, row in enumerate(reader, start=2):
             try:
-                title = (row.get("title") or "").strip()
+                norm = normalize(row)
+
+                title = norm["title"]
                 if not title:
                     errors.append(f"Row {i}: missing title")
                     continue
+                if len(title) > _CSV_MAX_TEXT:
+                    errors.append(f"Row {i}: title too long (max {_CSV_MAX_TEXT} chars)")
+                    continue
+                if norm["authors"] and len(norm["authors"]) > _CSV_MAX_TEXT:
+                    errors.append(f"Row {i}: authors too long (max {_CSV_MAX_TEXT} chars)")
+                    continue
+                if norm["publisher"] and len(norm["publisher"]) > _CSV_MAX_TEXT:
+                    errors.append(f"Row {i}: publisher too long (max {_CSV_MAX_TEXT} chars)")
+                    continue
+                if norm["series_name"] and len(norm["series_name"]) > _CSV_MAX_TEXT:
+                    errors.append(f"Row {i}: series_name too long (max {_CSV_MAX_TEXT} chars)")
+                    continue
 
-                isbn_val = (row.get("isbn") or "").strip() or None
-                media = (row.get("media_type") or "book").strip()
+                isbn_val = norm["isbn"]
+                media = norm["media_type"]
 
-                # Check duplicate
+                owned = norm["owned"]
+                if to_read_wishlist and norm["reading_status"] == "want_to_read":
+                    owned = False
+
+                # Check duplicate (within this file, then against the DB)
                 if isbn_val:
+                    if (isbn_val, media) in seen_in_file:
+                        skipped += 1
+                        continue
+                    seen_in_file.add((isbn_val, media))
                     existing = db.execute(
                         "SELECT id FROM items WHERE isbn = ? AND media_type = ?", (isbn_val, media)
                     ).fetchone()
@@ -981,45 +1571,166 @@ async def import_csv(request: Request, _=Depends(require_role("admin"))):
                         if mode == "skip":
                             skipped += 1
                             continue
-                        # mode == update: update existing
-                        _update_from_csv_row(db, existing["id"], row)
+                        # mode == update: refresh metadata, and reading state
+                        # for reading-tracker imports
+                        _update_from_csv_row(db, existing["id"], norm)
+                        if fmt != reading_imports.GENERIC:
+                            db.execute(
+                                "UPDATE items SET reading_status = COALESCE(?, reading_status), "
+                                "date_finished = COALESCE(?, date_finished), owned = ?, "
+                                "updated_at = datetime('now') WHERE id = ?",
+                                (norm["reading_status"], norm["date_finished"], int(owned), existing["id"]),
+                            )
                         imported += 1
                         continue
 
-                # Parse optional numeric fields
-                pub_year = row.get("publish_year") or row.get("year")
-                page_count = row.get("page_count") or row.get("pages")
+                pub_year = norm["publish_year"]
+                page_count = norm["page_count"]
 
-                db.execute(
+                cursor = db.execute(
                     """INSERT INTO items (title, authors, isbn, media_type, publisher,
-                       publish_year, page_count, series_name, source)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'csv_import')""",
+                       publish_year, page_count, series_name, series_position,
+                       reading_status, date_finished, owned, source)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         title,
-                        (row.get("authors") or row.get("author") or "").strip() or None,
+                        norm["authors"],
                         isbn_val,
                         media,
-                        (row.get("publisher") or "").strip() or None,
+                        norm["publisher"],
                         int(pub_year) if pub_year and str(pub_year).isdigit() else None,
                         int(page_count) if page_count and str(page_count).isdigit() else None,
-                        (row.get("series_name") or row.get("series") or "").strip() or None,
+                        norm["series_name"],
+                        norm.get("series_position"),
+                        norm["reading_status"],
+                        norm["date_finished"],
+                        int(owned),
+                        source,
                     ),
                 )
+                if isbn_val:
+                    new_item_ids.append(cursor.lastrowid)
                 imported += 1
             except Exception as e:
                 errors.append(f"Row {i}: {e}")
 
-    return {"imported": imported, "skipped": skipped, "errors": errors[:20]}
+    covers_queued = 0
+    if enrich_covers and new_item_ids and not os.environ.get("SHELF_DISABLE_COVER_ENRICH"):
+        covers_queued = len(new_item_ids)
+        asyncio.create_task(_enrich_import_covers(new_item_ids))
+
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "errors": errors[:20],
+        "format": fmt,
+        "covers_queued": covers_queued,
+    }
+
+
+def _authors_match(wanted: str | None, found: str | None) -> bool:
+    """The item's first author must appear among the result's authors.
+    Guards against adaptations and study guides of famous titles, which
+    rank high in title searches ('1984' -> a graded-reader adaptation)."""
+    if not wanted:
+        return True  # nothing to check against
+    if not found:
+        return False
+    first = wanted.split(",")[0].strip().casefold()
+    return bool(first) and first in found.casefold()
+
+
+async def _search_isbn_for_item(title: str, authors: str | None, client) -> tuple[str | None, str | None]:
+    """Find (isbn, cover_url) by field-scoped title/author search on Open
+    Library. Field search lets OL do the title matching itself, including
+    alternate titles ('1984' finds 'Nineteen Eighty-Four').
+
+    Goodreads exports omit ISBNs for many editions (Kindle especially);
+    this recovers one so the cover chain and future lookups can work.
+    """
+    first_author = (authors or "").split(",")[0].strip() or None
+    results = await openlibrary.search_by_title_author(title, first_author, client)
+    for res in results:
+        if _authors_match(authors, res.get("authors")):
+            return res.get("isbn"), res.get("cover_url")
+    return None, None
+
+
+async def _enrich_import_covers(item_ids: list[int]) -> None:
+    """Background task: fetch covers (and missing ISBNs) for imported items.
+
+    Items with an ISBN try the standard cover chain first (Open Library
+    covers -> Amazon -> Google Books). If that fails — or there is no ISBN —
+    a title/author search finds the work's best-known edition instead
+    (imported edition ISBNs are often print-on-demand ones with no cover
+    anywhere). A recovered ISBN is stored on ISBN-less items unless another
+    item already holds it. Best-effort — failures are logged and skipped.
+    """
+    enriched = 0
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        for item_id in item_ids:
+            try:
+                with get_db() as db:
+                    row = db.execute(
+                        "SELECT title, authors, isbn, cover_path FROM items WHERE id = ?",
+                        (item_id,),
+                    ).fetchone()
+                if not row or row["cover_path"]:
+                    continue
+
+                cover_path = None
+                if row["isbn"]:
+                    cover_path = await covers.download_cover(
+                        item_id, row["isbn"], None, None, client)
+
+                if not cover_path:
+                    found_isbn, cover_url = await _search_isbn_for_item(
+                        row["title"], row["authors"], client)
+                    if found_isbn and not row["isbn"]:
+                        isbn13 = isbn_svc.to_isbn13(found_isbn) or found_isbn
+                        isbn10 = isbn_svc.isbn13_to_isbn10(isbn13) if len(isbn13) == 13 else None
+                        with get_db() as db:
+                            taken = db.execute(
+                                "SELECT id FROM items WHERE isbn = ? AND id != ?",
+                                (isbn13, item_id),
+                            ).fetchone()
+                            if not taken:
+                                db.execute(
+                                    "UPDATE items SET isbn = ?, isbn10 = ?, "
+                                    "updated_at = datetime('now') WHERE id = ?",
+                                    (isbn13, isbn10, item_id),
+                                )
+                    if cover_url:
+                        cover_path = await covers.download_cover(
+                            item_id, None, cover_url, None, client)
+                    elif found_isbn and not row["isbn"]:
+                        cover_path = await covers.download_cover(
+                            item_id, found_isbn, None, None, client)
+
+                if cover_path:
+                    with get_db() as db:
+                        db.execute(
+                            "UPDATE items SET cover_path = ?, updated_at = datetime('now') WHERE id = ?",
+                            (cover_path, item_id),
+                        )
+                    enriched += 1
+            except Exception:
+                logger.exception("Cover enrichment failed for imported item %d", item_id)
+    logger.info("Import cover enrichment done: %d/%d covers fetched", enriched, len(item_ids))
 
 
 async def _scan_upc(request: Request, templates, upc_code: str, media_type: str, location_id: int | None, platform: str | None = None, mode: str = "add"):
     """Handle UPC barcode scan — look up via UPC Item DB + TMDb (or IGDB for games)."""
     upc_norm = upc_svc.normalize_barcode(upc_code)
+    # upc_norm goes to UPC Item DB / TMDb as scanned; upc_key is the canonical
+    # EAN-13 form everything in the database is stored and matched on, so the
+    # same disc scanned as UPC-A and as EAN-13 dedupes to one row (#20).
+    upc_key = upc_svc.normalize_upc(upc_code)
 
     # Check duplicate
     with get_db() as db:
         existing = db.execute(
-            "SELECT id, title FROM items WHERE upc = ? AND media_type = ?", (upc_norm, media_type)
+            "SELECT id, title FROM items WHERE upc = ? AND media_type = ?", (upc_key, media_type)
         ).fetchone()
     if existing:
         _log_scan(upc_norm, media_type, "duplicate", existing["id"], mode)
@@ -1037,15 +1748,25 @@ async def _scan_upc(request: Request, templates, upc_code: str, media_type: str,
         tmdb_key = get_setting(db, "tmdb_api_key")
 
     metadata = None
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        metadata = await tmdb.lookup_upc(upc_norm, tmdb_key, client)
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            metadata = await tmdb.lookup_upc(upc_norm, tmdb_key, client)
+    except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        logger.warning("Network error looking up UPC %s: %s", upc_norm, type(exc).__name__)
+        _log_scan(upc_norm, media_type, "error", mode=mode)
+        return templates.TemplateResponse(
+            request, "fragments/scan_result.html",
+            {"status": "error", "isbn": upc_norm, "media_type": media_type,
+             "message": "Metadata lookup failed — check connectivity", "preview_cover": None},
+        )
 
     if not metadata:
         _log_scan(upc_norm, media_type, "not_found", mode=mode)
         return templates.TemplateResponse(
             request, "fragments/scan_result.html",
             {"status": "not_found", "isbn": upc_norm, "media_type": media_type,
-             "message": "Not found — add manually below", "preview_cover": None},
+             "message": "Not found — add manually below", "preview_cover": None,
+             "locations": _manual_form_locations()},
         )
 
     loc_id = location_id if location_id and location_id > 0 else None
@@ -1054,7 +1775,7 @@ async def _scan_upc(request: Request, templates, upc_code: str, media_type: str,
             """INSERT INTO items (title, description, media_type, publish_year,
                location_id, upc, source) VALUES (?, ?, ?, ?, ?, ?, 'tmdb')""",
             (metadata["title"], metadata.get("description"), media_type,
-             metadata.get("publish_year"), loc_id, upc_norm),
+             metadata.get("publish_year"), loc_id, upc_key),
         )
         item_id = cursor.lastrowid
 
@@ -1110,7 +1831,8 @@ async def _scan_upc_game(request: Request, templates, upc_norm: str, location_id
         return templates.TemplateResponse(
             request, "fragments/scan_result.html",
             {"status": "not_found", "isbn": upc_norm, "media_type": "video_game",
-             "message": "Not found — add manually below", "preview_cover": None},
+             "message": "Not found — add manually below", "preview_cover": None,
+             "locations": _manual_form_locations()},
         )
 
     # Step 2: Search IGDB for metadata using that title
@@ -1145,7 +1867,7 @@ async def _scan_upc_game(request: Request, templates, upc_norm: str, location_id
                 metadata.get("series_name") if metadata else None,
                 platform_val,
                 loc_id,
-                upc_norm,
+                upc_svc.normalize_upc(upc_norm),
                 source,
             ),
         )
@@ -1572,6 +2294,11 @@ async def test_igdb_key(request: Request, _=Depends(require_role("admin"))):
     client_id = data.get("client_id", "")
     client_secret = data.get("client_secret", "")
     if not client_id or not client_secret:
+        # Masked fields post empty — fall back to the stored credentials
+        with get_db() as db:
+            client_id = client_id or get_setting(db, "igdb_client_id")
+            client_secret = client_secret or get_setting(db, "igdb_client_secret")
+    if not client_id or not client_secret:
         return {"ok": False, "message": "Both Client ID and Client Secret are required"}
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         return await igdb.test_credentials(client_id, client_secret, client)
@@ -1602,70 +2329,23 @@ def _update_from_csv_row(db, item_id: int, row: dict):
         )
 
 
-@router.post("/items/bulk-update")
-async def bulk_update(request: Request, _=Depends(require_role("admin"))):
-    """Bulk update multiple items with the same field values."""
-    data = await request.json()
-    item_ids = data.get("item_ids", [])
-    updates = data.get("updates", {})
-
-    if not item_ids or not updates:
-        return {"ok": False, "message": "No items or updates specified"}
-
-    allowed = {"media_type", "location_id", "reading_status", "owned"}
-    filtered = {k: v for k, v in updates.items() if k in allowed}
-    if not filtered:
-        return {"ok": False, "message": "No valid fields to update"}
-
-    placeholders = ",".join("?" for _ in item_ids)
-    set_clause = ", ".join(f"{k} = ?" for k in filtered)
-
-    with get_db() as db:
-        db.execute(
-            f"UPDATE items SET {set_clause}, updated_at = datetime('now') WHERE id IN ({placeholders})",
-            list(filtered.values()) + item_ids,
-        )
-
-    return {"ok": True, "updated": len(item_ids)}
-
-
-@router.post("/items/merge")
-async def merge_items(request: Request, _=Depends(require_role("admin"))):
-    """Merge multiple items into one, keeping the first as primary."""
-    data = await request.json()
-    keep_id = data.get("keep_id")
-    merge_ids = data.get("merge_ids", [])
-
-    if not keep_id or not merge_ids:
-        return {"ok": False, "message": "Specify keep_id and merge_ids"}
-
-    with get_db() as db:
-        primary = db.execute("SELECT * FROM items WHERE id = ?", (keep_id,)).fetchone()
-        if not primary:
-            return {"ok": False, "message": "Primary item not found"}
-
-        # Merge non-null fields from merged items into primary
-        fillable = ["subtitle", "authors", "publisher", "publish_year", "page_count",
-                     "description", "series_name", "narrator", "isbn"]
-        for mid in merge_ids:
-            other = db.execute("SELECT * FROM items WHERE id = ?", (mid,)).fetchone()
-            if not other:
-                continue
-            for field in fillable:
-                if not primary[field] and other[field]:
-                    db.execute(f"UPDATE items SET {field} = ? WHERE id = ?", (other[field], keep_id))
-
-            # Move related records
-            db.execute("UPDATE scan_log SET item_id = ? WHERE item_id = ?", (keep_id, mid))
-            db.execute("UPDATE reading_log SET item_id = ? WHERE item_id = ?", (keep_id, mid))
-            db.execute("DELETE FROM items WHERE id = ?", (mid,))
-
-    return {"ok": True, "merged": len(merge_ids)}
+_SCAN_LOG_RETENTION_DAYS = 90
+_SCAN_LOG_PRUNE_INTERVAL = 3600  # seconds between prune checks
+_scan_log_last_prune: float = float("-inf")  # -inf triggers prune on first call
 
 
 def _log_scan(isbn: str, media_type: str, result: str, item_id: int | None = None, mode: str = "add"):
+    import time
+    global _scan_log_last_prune
     with get_db() as db:
         db.execute(
             "INSERT INTO scan_log (isbn, media_type, result, item_id, mode) VALUES (?, ?, ?, ?, ?)",
             (isbn, media_type, result, item_id, mode),
         )
+        now = time.monotonic()
+        if now - _scan_log_last_prune >= _SCAN_LOG_PRUNE_INTERVAL:
+            _scan_log_last_prune = now
+            db.execute(
+                "DELETE FROM scan_log WHERE created_at < datetime('now', ?)",
+                (f"-{_SCAN_LOG_RETENTION_DAYS} days",),
+            )

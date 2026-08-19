@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Scan — Shelf{% endblock %}
 {% block head %}
-<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-<script src="https://unpkg.com/@zxing/browser@0.1.5/umd/zxing-browser.min.js"></script>
+<script src="/static/vendor/html5-qrcode-2.3.8.min.js"></script>
+<script src="/static/vendor/zxing-browser-0.1.5.min.js"></script>
 {% endblock %}
 {% block content %}
-<div class="max-w-3xl mx-auto" x-data="scanPage()">
+<div class="max-w-3xl mx-auto" x-data="scanPage">
 
     <!-- Mode Switcher -->
     <div class="flex flex-wrap gap-2 mb-4">
@@ -81,7 +81,7 @@
     </div>
 
     <!-- Scan Form -->
-    <form hx-post="/api/scan" hx-target="#scan-results" hx-swap="afterbegin" hx-on::after-request="this.querySelector('#isbn-input').value=''; this.querySelector('#isbn-input').focus();">
+    <form hx-post="/api/scan" hx-target="#scan-results" hx-swap="afterbegin" data-after-request="clear-scan-input">
         <input type="hidden" name="mode" :value="mode">
         <div class="bg-shelf-card rounded-xl border border-shelf-border p-6 mb-6">
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -90,7 +90,7 @@
                 <div x-show="mode === 'add' || mode === 'wishlist'" x-transition>
                     <label for="media-type" class="block text-sm font-medium text-shelf-muted mb-1">Media Type</label>
                     <select id="media-type" name="media_type"
-                            x-model="mediaType" @change="localStorage.setItem('shelf_media_type', mediaType); var si=document.getElementById('title-search-input'); if(si) si.value=''; var sr=document.getElementById('title-search-results'); if(sr) sr.innerHTML='';"
+                            x-model="mediaType" @change="persistMediaType()"
                             class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2.5 text-shelf-text focus:ring-2 focus:ring-shelf-accent focus:border-transparent outline-none">
                         {% for key, label in media_types.items() %}
                         <option value="{{ key }}">{{ label }}</option>
@@ -103,7 +103,7 @@
                     <label for="location" class="block text-sm font-medium text-shelf-muted mb-1"
                            x-text="mode === 'move' ? 'Target Location' : mode === 'inventory' ? 'Auditing Location' : 'Location'"></label>
                     <select id="location" name="location_id"
-                            x-model="location" @change="localStorage.setItem('shelf_location', location)"
+                            x-model="location" @change="persistLocation()"
                             class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2.5 text-shelf-text focus:ring-2 focus:ring-shelf-accent focus:border-transparent outline-none">
                         <option value="">None</option>
                         {% for loc in locations %}
@@ -116,7 +116,7 @@
                 <div x-show="(mode === 'add' || mode === 'wishlist') && mediaType === 'video_game'" x-transition style="display:none">
                     <label for="platform" class="block text-sm font-medium text-shelf-muted mb-1">Platform</label>
                     <select id="platform" name="platform"
-                            x-model="platform" @change="localStorage.setItem('shelf_platform', platform)"
+                            x-model="platform" @change="persistPlatform()"
                             class="w-full bg-shelf-bg border border-shelf-border rounded-lg px-3 py-2.5 text-shelf-text focus:ring-2 focus:ring-shelf-accent focus:border-transparent outline-none">
                         <option value="">Any / Unknown</option>
                         {% for key, label in game_platforms.items() %}
@@ -199,324 +199,9 @@
     </h2>
     <div id="scan-results" class="space-y-3"
          hx-get="/api/recent-scans" hx-trigger="load" hx-swap="innerHTML"
-         hx-vals='js:{"mode": localStorage.getItem("shelf_scan_mode") || "add"}'>
+         data-vals-scan-mode>
     </div>
 </div>
 
-<script>
-function scanPage() {
-    return {
-        mode: localStorage.getItem('shelf_scan_mode') || 'add',
-        mediaType: localStorage.getItem('shelf_media_type') || 'book',
-        platform: localStorage.getItem('shelf_platform') || '',
-        location: localStorage.getItem('shelf_location') || '',
-        borrowerId: '',
-        cameraActive: false,
-        scanPaused: false,
-        scanLoading: false,
-        scanResult: null,
-        scanner: null,
-        lastScanned: '',
-        lastScanTime: 0,
-        inventoryScannedIds: [],
-        isZxingFallback: false,
-        zxingReader: null,
-        zxingControls: null,
-        zxingVideo: null,
-
-        isIosDevice() {
-            const ua = navigator.userAgent;
-            return /iPad|iPhone|iPod/.test(ua) || (ua.includes("Macintosh") && "ontouchend" in document);
-        },
-
-        shouldUseZxing() {
-            return this.isIosDevice();
-        },
-
-        modes: [
-            {id: 'add', label: 'Add'},
-            {id: 'wishlist', label: 'Wishlist'},
-            {id: 'lend', label: 'Lend'},
-            {id: 'return', label: 'Return'},
-            {id: 'move', label: 'Move'},
-            {id: 'inventory', label: 'Inventory'},
-            {id: 'lookup', label: 'Lookup'},
-            {id: 'quick_rate', label: 'Quick Rate'},
-        ],
-
-        get modeConfig() {
-            var configs = {
-                add: {heading: 'Add Items', description: 'Scan barcodes to add items to your collection.'},
-                wishlist: {heading: 'Add to Wishlist', description: 'Scan to save items you want but haven\'t bought yet.'},
-                lend: {heading: 'Lend Items', description: 'Select a borrower, then scan items to check them out.'},
-                'return': {heading: 'Return Items', description: 'Scan items to check them back in.'},
-                move: {heading: 'Move Items', description: 'Select a target location, then scan items to move them.'},
-                inventory: {heading: 'Inventory Audit', description: 'Select a location and scan every item you find there. Then check for missing items.'},
-                lookup: {heading: 'Lookup', description: 'Scan to check if an item is in your collection. No changes are made.'},
-                quick_rate: {heading: 'Quick Rate', description: 'Scan to mark items as read or completed.'},
-            };
-            return configs[this.mode] || configs.add;
-        },
-
-        loadRecentScans(m) {
-            fetch('/api/recent-scans?mode=' + encodeURIComponent(m))
-                .then(function(r) { return r.text(); })
-                .then(function(html) {
-                    document.getElementById('scan-results').innerHTML = html;
-                });
-        },
-
-        setMode(m) {
-            this.mode = m;
-            localStorage.setItem('shelf_scan_mode', m);
-            document.getElementById('inventory-missing').innerHTML = '';
-            this.inventoryScannedIds = [];
-            this.loadRecentScans(m);
-            var si = document.getElementById('title-search-input');
-            if (si) si.value = '';
-            var sr = document.getElementById('title-search-results');
-            if (sr) sr.innerHTML = '';
-        },
-
-        // Client-side validation before form submit
-        init() {
-            var self = this;
-            var form = document.querySelector('form[hx-post="/api/scan"]');
-            if (form) {
-                form.addEventListener('htmx:beforeRequest', function(e) {
-                    if (self.mode === 'lend' && !self.borrowerId) {
-                        e.preventDefault();
-                        showToast('Select a borrower first', 'error');
-                        return false;
-                    }
-                    if ((self.mode === 'move' || self.mode === 'inventory') && !self.location) {
-                        e.preventDefault();
-                        showToast('Select a location first', 'error');
-                        return false;
-                    }
-                });
-            }
-        },
-
-        async showMissing() {
-            var form = new FormData();
-            form.set('location_id', this.location);
-            form.set('scanned_ids', this.inventoryScannedIds.join(','));
-            var resp = await fetch('/api/inventory/missing', {method: 'POST', body: form});
-            var html = await resp.text();
-            document.getElementById('inventory-missing').innerHTML = html;
-        },
-
-        async toggleCamera() {
-            if (this.cameraActive) {
-                await this.stopCamera();
-            } else {
-                await this.startCamera();
-            }
-        },
-
-        async startCamera() {
-            try {
-                this.cameraActive = true;
-                this.scanPaused = false;
-                this.scanResult = null;
-                await this.$nextTick();
-
-                this.isZxingFallback = this.shouldUseZxing();
-
-                if (this.isZxingFallback) {
-                    await this.startZxingScanner();
-                } else {
-                    this.scanner = new Html5Qrcode('camera-reader');
-                    await this.scanner.start(
-                        { facingMode: 'environment' },
-                        { fps: 10, qrbox: { width: 280, height: 100 }, aspectRatio: 1.5 },
-                        (decodedText) => this.onScan(decodedText),
-                        () => {}
-                    );
-                }
-            } catch (err) {
-                this.cameraActive = false;
-                if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
-                    showToast('Camera requires HTTPS. Access Shelf via https:// and accept the certificate.', 'error');
-                } else {
-                    showToast('Camera access denied. Check browser permissions for this site.', 'error');
-                }
-            }
-        },
-
-        async startZxingScanner() {
-            if (!this.isZxingFallback) return;
-
-            await this.stopZxingScanner();
-            this.scanLoading = true;
-
-            const hints = new Map();
-            hints.set(ZXing.BrowserMultiFormatReader.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.EAN_8]);
-            hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-
-            this.zxingReader = new ZXing.BrowserMultiFormatReader(hints, {
-                delayBetweenScanAttempts: 100,
-                delayBetweenScanSuccess: 250,
-            });
-
-            const constraints = {
-                audio: false,
-                video: {
-                    width: { ideal: 1920 },
-                    height: { ideal: 1080 },
-                    facingMode: { ideal: "environment" },
-                }
-            };
-
-            this.zxingVideo = document.getElementById('zxing-video');
-
-            try {
-                this.zxingControls = await this.zxingReader.decodeFromConstraints(constraints, this.zxingVideo, (result, error) => {
-                    if (result) {
-                        this.onScan(result.getText());
-                        return;
-                    }
-                });
-                this.scanLoading = false;
-            } catch (error) {
-                console.error("zxing start error", error);
-                this.cameraActive = false;
-                showToast('Camera access denied. Check browser permissions.', 'error');
-                this.scanLoading = false;
-            }
-        },
-
-        async stopZxingScanner() {
-            if (this.zxingControls) {
-                this.zxingControls.stop();
-                this.zxingControls = null;
-            }
-            if (this.zxingReader) {
-                this.zxingReader.reset();
-                this.zxingReader = null;
-            }
-        },
-
-        async stopCamera() {
-            if (this.isZxingFallback) {
-                await this.stopZxingScanner();
-            } else if (this.scanner) {
-                try { await this.scanner.stop(); } catch(e) {}
-                this.scanner = null;
-            }
-            this.cameraActive = false;
-            this.scanPaused = false;
-            this.scanResult = null;
-        },
-
-        async resumeScanning() {
-            this.scanResult = null;
-            this.scanLoading = false;
-            this.lastScanned = '';
-            try {
-                if (this.isZxingFallback) {
-                    if (this.zxingControls) {
-                        this.zxingControls.stop();
-                        await this.startZxingScanner();
-                    }
-                } else {
-                    this.scanner.resume();
-                }
-            } catch (err) {}
-            this.scanPaused = false;
-        },
-
-        async onScan(code) {
-            if (this.scanPaused) return;
-
-            // Client-side validation
-            if (this.mode === 'lend' && !this.borrowerId) {
-                showToast('Select a borrower first', 'error');
-                return;
-            }
-            if ((this.mode === 'move' || this.mode === 'inventory') && !this.location) {
-                showToast('Select a location first', 'error');
-                return;
-            }
-
-            var now = Date.now();
-            if (code === this.lastScanned && now - this.lastScanTime < 3000) return;
-            this.lastScanned = code;
-            this.lastScanTime = now;
-
-            // Pause scanner immediately
-            this.scanPaused = true;
-            this.scanLoading = true;
-            this.scanResult = null;
-            if (!this.isZxingFallback) {
-                try { await this.scanner.pause(true); } catch(e) {}
-            }
-
-            // Beep
-            try {
-                var ctx = new (window.AudioContext || window.webkitAudioContext)();
-                var osc = ctx.createOscillator();
-                var gain = ctx.createGain();
-                osc.connect(gain);
-                gain.connect(ctx.destination);
-                osc.frequency.value = 880;
-                gain.gain.value = 0.3;
-                osc.start();
-                osc.stop(ctx.currentTime + 0.1);
-            } catch(e) {}
-
-            // Submit scan via fetch so we can capture the result
-            var form = document.querySelector('form[hx-post="/api/scan"]');
-            var formData = new FormData(form);
-            formData.set('isbn', code);
-            formData.set('mode', this.mode);
-            if (this.mode === 'lend') formData.set('borrower_id', this.borrowerId);
-            try {
-                var resp = await fetch('/api/scan', { method: 'POST', body: formData });
-                var html = await resp.text();
-
-                // Insert result into the scan results list
-                var results = document.getElementById('scan-results');
-                results.insertAdjacentHTML('afterbegin', html);
-                htmx.process(results.firstElementChild);
-
-                // Parse the result to show in overlay
-                var tmp = document.createElement('div');
-                tmp.innerHTML = html;
-                var titleEl = tmp.querySelector('.font-medium');
-                var authorsEl = tmp.querySelector('.text-sm.text-shelf-muted');
-                var coverEl = tmp.querySelector('img');
-                var badgeEl = tmp.querySelector('span[class*="rounded-full"]');
-                var badge = badgeEl ? badgeEl.textContent.trim() : '';
-
-                var ok = html.includes('bg-shelf-success') || html.includes('bg-blue-500') || html.includes('bg-orange-500') || html.includes('bg-purple-500');
-                var warn = html.includes('bg-shelf-warning');
-
-                this.scanResult = {
-                    ok: ok,
-                    warn: warn,
-                    label: badge || 'done',
-                    title: titleEl ? titleEl.textContent.trim() : null,
-                    authors: authorsEl ? authorsEl.textContent.trim() : null,
-                    cover: coverEl ? coverEl.getAttribute('src').replace(/^\//, '') : null,
-                    isbn: code
-                };
-
-                // Track item IDs for inventory mode
-                if (this.mode === 'inventory') {
-                    var linkEl = tmp.querySelector('a[href^="/item/"]');
-                    if (linkEl) {
-                        var match = linkEl.getAttribute('href').match(/\/item\/(\d+)/);
-                        if (match) this.inventoryScannedIds.push(parseInt(match[1]));
-                    }
-                }
-            } catch (err) {
-                this.scanResult = { ok: false, warn: false, label: 'error', title: 'Network error', isbn: code };
-            }
-            this.scanLoading = false;
-        }
-    }
-}
-</script>
+<script src="/static/js/scan.js"></script>
 {% endblock %}

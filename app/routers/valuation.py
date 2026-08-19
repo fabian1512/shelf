@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Form
@@ -7,8 +8,11 @@ from fastapi.responses import HTMLResponse
 from starlette.responses import StreamingResponse
 
 from app.auth import require_role
+from app.config import MEDIA_TYPES
 from app.database import get_db, get_all_settings
 from app.services import isbndb
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
 
@@ -86,7 +90,7 @@ async def test_tmdb_key(request: Request, _=Depends(require_role("admin"))):
         return {"ok": False, "message": "Connection failed — check network"}
 
 
-@router.post("/valuate/{item_id}")
+@router.post("/valuate/{item_id:int}")
 async def valuate_item(item_id: int, _=Depends(require_role("admin"))):
     """Look up price for a single item."""
     with get_db() as db:
@@ -114,6 +118,22 @@ async def valuate_item(item_id: int, _=Depends(require_role("admin"))):
             )
         return {"ok": True, "value": price}
     return {"ok": False, "message": "No price found"}
+
+
+
+
+def _snapshot_valuation() -> None:
+    """Append a valuation_history row after a batch run (feeds the stats chart)."""
+    with get_db() as db:
+        row = db.execute(
+            "SELECT COALESCE(SUM(estimated_value), 0) as total, COUNT(*) as c "
+            "FROM items WHERE estimated_value IS NOT NULL"
+        ).fetchone()
+        if row["c"] > 0:
+            db.execute(
+                "INSERT INTO valuation_history (total_value, priced_count) VALUES (?, ?)",
+                (row["total"], row["c"]),
+            )
 
 
 @router.post("/valuate/all")
@@ -152,6 +172,7 @@ async def valuate_all(_=Depends(require_role("admin"))):
                 isbndb._save_cache(cache)
 
     isbndb._save_cache(cache)
+    _snapshot_valuation()
     return results
 
 
@@ -201,10 +222,12 @@ async def valuate_all_stream(request: Request, _=Depends(require_role("admin")))
                         isbndb._save_cache(cache)
 
             isbndb._save_cache(cache)
+            _snapshot_valuation()
             await queue.put({"type": "done", **results})
-        except Exception as e:
+        except Exception:
+            logger.exception("Valuation failed")
             isbndb._save_cache(cache)
-            await queue.put({"type": "error", "message": str(e)})
+            await queue.put({"type": "error", "message": "Valuation failed — check server logs"})
 
     async def event_stream():
         task = asyncio.create_task(run_valuate())
@@ -223,30 +246,48 @@ async def valuate_all_stream(request: Request, _=Depends(require_role("admin")))
 
 @router.get("/valuation/report")
 async def valuation_report(request: Request, _=Depends(require_role("viewer"))):
-    """Generate an insurance valuation report page."""
+    """Insurance valuation report: every item grouped by location with
+    per-location subtotals, so the printout documents what exists and
+    where it is — not just what has a price."""
     templates = request.app.state.templates
 
     with get_db() as db:
         items = db.execute(
-            "SELECT i.*, l.name as location_name FROM items i "
+            "SELECT i.*, l.name as location_name, "
+            "COALESCE(i.manual_value, i.estimated_value) AS effective_value "
+            "FROM items i "
             "LEFT JOIN locations l ON i.location_id = l.id "
-            "WHERE i.estimated_value IS NOT NULL "
-            "ORDER BY i.estimated_value DESC"
+            "ORDER BY (l.name IS NULL), l.name COLLATE NOCASE, "
+            "(COALESCE(i.manual_value, i.estimated_value) IS NULL), "
+            "COALESCE(i.manual_value, i.estimated_value) DESC, i.title COLLATE NOCASE"
         ).fetchall()
-        total_items = db.execute("SELECT COUNT(*) as c FROM items").fetchone()["c"]
         total_with_isbn = db.execute("SELECT COUNT(*) as c FROM items WHERE isbn IS NOT NULL").fetchone()["c"]
 
-    priced = [i for i in items if i["estimated_value"]]
-    total_value = sum(i["estimated_value"] for i in priced)
+    total_items = len(items)
+    priced = [i for i in items if i["effective_value"]]
+    total_value = sum(i["effective_value"] for i in priced)
     avg_price = total_value / len(priced) if priced else 0
     unpriced = total_items - len(priced)
     estimated_missing = avg_price * unpriced
     grand_total = total_value + estimated_missing
 
+    # Group by location (query is already ordered by location)
+    location_groups = []
+    for item in items:
+        name = item["location_name"] or "No location"
+        if not location_groups or location_groups[-1]["name"] != name:
+            location_groups.append({"name": name, "items": [], "subtotal": 0.0, "priced_count": 0})
+        group = location_groups[-1]
+        group["items"].append(item)
+        if item["effective_value"]:
+            group["subtotal"] += item["effective_value"]
+            group["priced_count"] += 1
+
+    from datetime import date
     return templates.TemplateResponse(
         request, "valuation_report.html",
         {
-            "items": items,
+            "location_groups": location_groups,
             "total_items": total_items,
             "total_with_isbn": total_with_isbn,
             "priced_count": len(priced),
@@ -255,5 +296,7 @@ async def valuation_report(request: Request, _=Depends(require_role("viewer"))):
             "unpriced_count": unpriced,
             "estimated_missing": estimated_missing,
             "grand_total": grand_total,
+            "report_date": date.today().isoformat(),
+            "media_types": MEDIA_TYPES,
         },
     )
