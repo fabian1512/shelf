@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="https://buymeacoffee.com/fabian1512" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50" width="210"></a>
+</p>
+
 # Shelf
 
 A self-hosted home library catalog with barcode scanning, multi-mode scanning workflows, automatic metadata lookup, cover art, and collection management — all in a single Docker container.
